@@ -1,0 +1,43 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python environments and caches
+.venv*/
+venv/
+.pip-cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.test-tmp/
+__pycache__/
+*.py[cod]
+.coverage
+htmlcov/
+
+# Local databases, conversation history and model weights
+/memory/
+/models/
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.db
+*.db-*
+
+# Frontend dependencies and generated files
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+*.log
+
+# Local editor settings and presentation outputs
+.vscode/
+.idea/
+/deliverables/
+.DS_Store
+Thumbs.db
