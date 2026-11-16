@@ -1,0 +1,485 @@
+from __future__ import annotations
+
+import unittest
+import asyncio
+import json
+import tempfile
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+from langchain_core.outputs import ChatGeneration, LLMResult
+
+from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.checkpoint.memory import MemorySaver
+from langchain.mcp import MCPAdapter
+
+from llm_demo import build_graph
+from project_docs import build_project_docs_server
+from repo_search import BaselineRepositorySearch, Fts5RepositorySearch
+from swe_qa_io import load_jsonl
+from swe_qa_runner import (
+    ModelUsageRecorder,
+    _freeze_run_config,
+    _repository_root,
+    _usage,
+    citation_report,
+    judge_run,
+    paired_comparison,
+    run_experiment,
+    main,
+    score_judgment,
+    summarize_judgments,
+)
+
+
+class FakeChatModel:
+    def __init__(self, evidence_id: str):
+        self.evidence_id = evidence_id
+        self.calls = []
+        self.responses = [
+            AIMessage(
+                content="",
+                tool_calls=[{
+                    "name": "search_project_docs",
+                    "args": {"query": "checkout"},
+                    "id": "search-1",
+                    "type": "tool_call",
+                }],
+            ),
+            "SUFFICIENT",
+            f"The function checks the revision [EVIDENCE:{evidence_id}].",
+        ]
+
+    def bind_tools(self, _tools):
+        return self
+
+    def get_num_tokens(self, text):
+        return len(text.split())
+
+    async def ainvoke(self, messages):
+        self.calls.append(list(messages))
+        value = self.responses.pop(0)
+        return AIMessage(content=value) if isinstance(value, str) else value
+
+
+class FakeJudgeModel:
+    async def ainvoke(self, messages):
+        self.prompt = messages[0].content
+        return AIMessage(content=json.dumps({
+            "correctness": 8,
+            "completeness": 7,
+            "relevance": 9,
+            "clarity": 8,
+            "reasoning": 6,
+        }))
+
+
+class InvalidFakeJudgeModel:
+    def __init__(self):
+        self.calls = 0
+
+    async def ainvoke(self, _messages):
+        self.calls += 1
+        return AIMessage(content="not json")
+
+
+class EvaluationMetricTests(unittest.TestCase):
+    def test_usage_callback_counts_calls_absent_from_checkpoint_messages(self):
+        recorder = ModelUsageRecorder()
+        for name, input_tokens in (("analyze", 10), ("assess", 20), ("final", 30)):
+            recorder.on_llm_end(LLMResult(generations=[[ChatGeneration(message=AIMessage(
+                content=name,
+                usage_metadata={"input_tokens": input_tokens, "output_tokens": 2, "total_tokens": input_tokens + 2},
+            ))]]))
+
+        self.assertEqual(recorder.usage()["input_tokens"], 60)
+        self.assertEqual(recorder.usage()["output_tokens"], 6)
+        self.assertEqual(recorder.usage()["model_call_count"], 3)
+
+    def test_resuming_rejects_a_changed_model_or_dataset_config(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "run.config.json"
+            _freeze_run_config(path, {"model": "first", "questions_sha256": "aaa"})
+            _freeze_run_config(path, {"model": "first", "questions_sha256": "aaa"})
+            with self.assertRaisesRegex(ValueError, "configuration changed"):
+                _freeze_run_config(path, {"model": "second", "questions_sha256": "aaa"})
+
+    def test_usage_totals_model_calls_and_handles_unavailable_metadata(self):
+        messages = [
+            AIMessage(content="first", usage_metadata={"input_tokens": 10, "output_tokens": 3, "total_tokens": 13}),
+            AIMessage(content="second", usage_metadata={"input_tokens": 7, "output_tokens": 2, "total_tokens": 9}),
+        ]
+
+        usage = _usage(messages)
+
+        self.assertEqual(usage, {"input_tokens": 17, "output_tokens": 5, "total_tokens": 22, "available": True})
+        self.assertFalse(_usage([AIMessage(content="no usage")])["available"])
+
+    def test_summary_counts_scored_failed_and_citation_id_cases(self):
+        rows = [
+            {
+                "case_id": "scored",
+                "scores": {"correctness": 8, "completeness": 7, "relevance": 9, "clarity": 8, "reasoning": 6, "total": 38, "mean": 7.6},
+                "usage": {"available": True, "input_tokens": 100, "output_tokens": 40},
+                "latency_seconds": 2.5,
+                "citations": {"all_valid": True},
+            },
+            {"case_id": "generation-error", "error": "gateway error", "judge_error": None},
+            {"case_id": "judge-error", "answer": "answer", "judge_error": "invalid JSON"},
+        ]
+
+        summary = summarize_judgments(rows)
+
+        self.assertEqual(summary["total_cases"], 3)
+        self.assertEqual(summary["scored_cases"], 1)
+        self.assertEqual(summary["generation_failed_cases"], 1)
+        self.assertEqual(summary["judge_failed_cases"], 1)
+        self.assertEqual(summary["mean_input_tokens"], 100)
+        self.assertEqual(summary["valid_citation_id_rate"], 1)
+
+    def test_repository_root_checks_snapshot_metadata(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir)
+            source = data_dir / "repositories" / "owner__repo" / "source"
+            source.mkdir(parents=True)
+            (source.parent / "snapshot.json").write_text(
+                json.dumps({"repo": "owner/repo", "commit_id": "a" * 40}), encoding="utf-8"
+            )
+            manifest = {"repositories": [{
+                "repo": "owner/repo",
+                "commit_id": "a" * 40,
+                "snapshot_path": "repositories/owner__repo/source",
+            }]}
+
+            self.assertEqual(_repository_root(data_dir, manifest, "owner/repo"), source)
+            with self.assertRaisesRegex(ValueError, "not in the prepared manifest"):
+                _repository_root(data_dir, manifest, "owner/other")
+
+    def test_run_experiment_rejects_unknown_strategy_before_reading_files(self):
+        with self.assertRaisesRegex(ValueError, "strategy must be"):
+            asyncio.run(run_experiment(
+                strategy="unknown",
+                questions_path=Path("missing.jsonl"),
+                manifest_path=Path("missing.json"),
+                output_path=Path("runs"),
+            ))
+
+    def test_run_experiment_records_a_fake_model_result_and_resumes_by_case_id(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            data_dir = root / "prepared"
+            repo_root = data_dir / "repositories" / "owner__repo" / "source"
+            repo_root.mkdir(parents=True)
+            (repo_root / "git.py").write_text(
+                "def checkout(revision):\n    return revision\n", encoding="utf-8"
+            )
+            commit_id = "a" * 40
+            (repo_root.parent / "snapshot.json").write_text(
+                json.dumps({"repo": "owner/repo", "commit_id": commit_id}), encoding="utf-8"
+            )
+            case = {
+                "case_id": "case-1",
+                "repo": "owner/repo",
+                "commit_id": commit_id,
+                "question": "How does checkout work?",
+                "answer": "It returns the requested revision.",
+            }
+            questions = data_dir / "questions.jsonl"
+            questions.write_text(json.dumps(case) + "\n", encoding="utf-8")
+            manifest = data_dir / "selection_manifest.json"
+            manifest.write_text(json.dumps({"repositories": [{
+                "repo": "owner/repo",
+                "commit_id": commit_id,
+                "snapshot_path": "repositories/owner__repo/source",
+            }]}), encoding="utf-8")
+            output_dir = data_dir / "runs"
+            evidence_id = BaselineRepositorySearch(repo_root).search("checkout")[0].evidence_id
+            fake_model = FakeChatModel(evidence_id)
+
+            with patch("swe_qa_runner.create_llm", return_value=fake_model):
+                asyncio.run(run_experiment(
+                    strategy="baseline",
+                    questions_path=questions,
+                    manifest_path=manifest,
+                    output_path=output_dir,
+                ))
+            with patch("swe_qa_runner.create_llm", return_value=FakeChatModel(evidence_id)):
+                asyncio.run(run_experiment(
+                    strategy="baseline",
+                    questions_path=questions,
+                    manifest_path=manifest,
+                    output_path=output_dir,
+                ))
+
+            results = load_jsonl(output_dir / "baseline.jsonl")
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]["answer"], f"The function checks the revision [EVIDENCE:{evidence_id}].")
+            self.assertTrue(results[0]["citations"]["all_valid"])
+            self.assertEqual(results[0]["error"], None)
+
+    def test_judge_run_formats_reference_and_persists_official_dimensions(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            candidate = root / "baseline.jsonl"
+            candidate.write_text(json.dumps({
+                "case_id": "case-1",
+                "repo": "owner/repo",
+                "question": "Where is checkout implemented?",
+                "reference_answer": "In git.py.",
+                "answer": "The checkout function is in git.py.",
+                "strategy": "baseline",
+                "latency_seconds": 1.2,
+                "usage": {"available": False},
+            }) + "\n", encoding="utf-8")
+            prompt = root / "judge.txt"
+            prompt.write_text(
+                "Question:{question}\nReference:{reference}\nCandidate:{candidate}",
+                encoding="utf-8",
+            )
+            output = root / "judged.jsonl"
+            fake_judge = FakeJudgeModel()
+
+            with patch("swe_qa_runner._judge_model", return_value=fake_judge):
+                asyncio.run(judge_run(
+                    input_path=candidate,
+                    prompt_path=prompt,
+                    output_path=output,
+                ))
+
+            result = load_jsonl(output)[0]
+            self.assertIn("In git.py.", fake_judge.prompt)
+            self.assertIn("The checkout function is in git.py.", fake_judge.prompt)
+            self.assertEqual(result["scores"]["total"], 38)
+            self.assertEqual(result["total_score"], 38)
+            self.assertTrue(output.with_suffix(output.suffix + ".config.json").is_file())
+
+    def test_judge_failure_is_recorded_and_can_be_retried(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            input_path = root / "run.jsonl"
+            input_path.write_text(json.dumps({
+                "case_id": "case-error",
+                "repo": "owner/repo",
+                "question": "question",
+                "reference_answer": "reference",
+                "answer": "candidate",
+            }) + "\n", encoding="utf-8")
+            prompt_path = root / "judge.txt"
+            prompt_path.write_text("{question} {reference} {candidate}", encoding="utf-8")
+            output_path = root / "judged.jsonl"
+            invalid = InvalidFakeJudgeModel()
+            with patch("swe_qa_runner._judge_model", return_value=invalid):
+                asyncio.run(judge_run(input_path=input_path, prompt_path=prompt_path, output_path=output_path))
+            row = load_jsonl(output_path)[0]
+            self.assertIn("JSONDecodeError", row["judge_error"])
+            self.assertIsNone(row["scores"])
+
+            good = FakeJudgeModel()
+            with patch("swe_qa_runner._judge_model", return_value=good):
+                asyncio.run(judge_run(input_path=input_path, prompt_path=prompt_path, output_path=output_path))
+            rows = load_jsonl(output_path)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[-1]["scores"]["total"], 38)
+
+    def test_judge_preserves_generation_failures_without_calling_model(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            input_path = root / "run.jsonl"
+            input_path.write_text(json.dumps({
+                "case_id": "generation-failed", "answer": None, "error": "TimeoutError: failed",
+            }) + "\n", encoding="utf-8")
+            prompt_path = root / "judge.txt"
+            prompt_path.write_text("{question} {reference} {candidate}", encoding="utf-8")
+            output_path = root / "judged.jsonl"
+            fake_judge = AsyncMock()
+            fake_judge.model_name = "test-judge"
+            fake_judge.openai_api_base = "http://judge.example/v1"
+            fake_judge.temperature = 0
+
+            with patch("swe_qa_runner._judge_model", return_value=fake_judge):
+                for _ in range(2):
+                    asyncio.run(judge_run(input_path=input_path, prompt_path=prompt_path, output_path=output_path))
+
+            rows = load_jsonl(output_path)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["error"], "TimeoutError: failed")
+            self.assertIsNone(rows[0]["scores"])
+            fake_judge.ainvoke.assert_not_awaited()
+
+    def test_judge_rejects_changed_endpoint_when_resuming(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            input_path = root / "run.jsonl"
+            input_path.write_text("", encoding="utf-8")
+            prompt_path = root / "judge.txt"
+            prompt_path.write_text("{question} {reference} {candidate}", encoding="utf-8")
+            output_path = root / "judged.jsonl"
+            fake_judge = FakeJudgeModel()
+            fake_judge.openai_api_base = "http://first.example/v1"
+            with patch("swe_qa_runner._judge_model", return_value=fake_judge):
+                asyncio.run(judge_run(input_path=input_path, prompt_path=prompt_path, output_path=output_path))
+                fake_judge.openai_api_base = "http://second.example/v1"
+                with self.assertRaisesRegex(ValueError, "configuration changed"):
+                    asyncio.run(judge_run(input_path=input_path, prompt_path=prompt_path, output_path=output_path))
+
+    def test_summary_counts_latest_judge_attempt_once_per_case(self):
+        score = score_judgment(dict.fromkeys(
+            ("correctness", "completeness", "relevance", "clarity", "reasoning"), 8,
+        ))
+        rows = [
+            {"case_id": "retried", "scores": None, "judge_error": "temporary failure"},
+            {"case_id": "retried", "scores": score, "latency_seconds": 1, "judge_error": None},
+            {"case_id": "failed", "scores": None, "error": "generation failure"},
+        ]
+
+        summary = summarize_judgments(rows)
+
+        self.assertEqual(summary["total_cases"], 2)
+        self.assertEqual(summary["scored_cases"], 1)
+        self.assertEqual(summary["generation_failed_cases"], 1)
+        self.assertEqual(summary["judge_failed_cases"], 0)
+
+    def test_cli_dispatches_run_and_judge_commands_without_running_network(self):
+        def run_coroutine(coroutine):
+            loop = asyncio.new_event_loop()
+            try:
+                return loop.run_until_complete(coroutine)
+            finally:
+                loop.close()
+
+        with patch("swe_qa_runner.run_experiment", new_callable=AsyncMock) as run, patch(
+            "swe_qa_runner.asyncio.run", side_effect=run_coroutine
+        ):
+            self.assertEqual(main(["run", "--strategy", "baseline"]), 0)
+            run.assert_awaited_once()
+
+        with patch("swe_qa_runner.judge_run", new_callable=AsyncMock) as judge, patch(
+            "swe_qa_runner.asyncio.run", side_effect=run_coroutine
+        ):
+            self.assertEqual(main(["judge", "--input", "input.jsonl", "--output", "out.jsonl"]), 0)
+            judge.assert_awaited_once()
+
+    def test_shared_graph_requires_and_records_real_evidence_ids(self):
+        async def scenario(root: Path, searcher: Fts5RepositorySearch, evidence_id: str):
+            server = build_project_docs_server(
+                root,
+                dynamic=True,
+                search_index=searcher,
+                evidence_budget_tokens=4_000,
+                token_counter=lambda text: len(text.split()),
+            )
+            async with MCPAdapter(server) as adapter:
+                model = FakeChatModel(evidence_id)
+                graph = build_graph(
+                    model,
+                    tools=await adapter.list_tools(),
+                    checkpointer=MemorySaver(),
+                    memory_store=None,
+                    require_citations=True,
+                )
+                state = await graph.ainvoke(
+                    {"messages": [HumanMessage("How does checkout work?")], "thread_id": "test-case"},
+                    config={"configurable": {"thread_id": "test-case"}},
+                )
+                return model, state
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "git.py").write_text(
+                "def checkout(revision):\n    return revision\n", encoding="utf-8"
+            )
+            searcher = Fts5RepositorySearch(root)
+            try:
+                evidence_id = searcher.search("checkout")[0].evidence_id
+                model, state = asyncio.run(scenario(root, searcher, evidence_id))
+            finally:
+                searcher.close()
+
+            self.assertIn("[EVIDENCE:<id>]", model.calls[0][0].content)
+            self.assertEqual(state["answer"], f"The function checks the revision [EVIDENCE:{evidence_id}].")
+            self.assertIn(evidence_id, state["tool_results"][0]["evidence_ids"])
+            report = citation_report(state["answer"], state["tool_results"][0]["evidence_ids"])
+            self.assertTrue(report["all_valid"])
+
+    def test_judge_score_is_the_sum_of_the_official_five_dimensions(self):
+        scores = {
+            "correctness": 8,
+            "completeness": 7,
+            "relevance": 9,
+            "clarity": 8,
+            "reasoning": 6,
+        }
+
+        result = score_judgment(scores)
+
+        self.assertEqual(result["total"], 38)
+        self.assertEqual(result["mean"], 7.6)
+
+    def test_rejects_missing_or_out_of_range_judge_scores(self):
+        with self.assertRaisesRegex(ValueError, "five"):
+            score_judgment({"correctness": 9})
+        with self.assertRaisesRegex(ValueError, "1 and 10"):
+            score_judgment({
+                "correctness": 11,
+                "completeness": 7,
+                "relevance": 7,
+                "clarity": 7,
+                "reasoning": 7,
+            })
+
+    def test_citation_report_checks_ids_against_returned_evidence(self):
+        report = citation_report(
+            "The method validates the endpoint [EVIDENCE:0123456789abcdef]. "
+            "See also [EVIDENCE:ffffffffffffffff].",
+            {"0123456789abcdef"},
+        )
+
+        self.assertEqual(report["cited_ids"], ["0123456789abcdef", "ffffffffffffffff"])
+        self.assertEqual(report["valid_ids"], ["0123456789abcdef"])
+        self.assertEqual(report["invalid_ids"], ["ffffffffffffffff"])
+        self.assertFalse(report["all_valid"])
+
+    def test_paired_comparison_matches_cases_by_id_and_counts_wins(self):
+        baseline = [
+            {"case_id": "a", "repo": "owner/repo", "scores": {"total": 20}},
+            {"case_id": "b", "repo": "owner/repo", "total_score": 30},
+        ]
+        treatment = [
+            {"case_id": "b", "repo": "owner/repo", "total_score": 32},
+            {"case_id": "a", "repo": "owner/repo", "total_score": 20},
+        ]
+
+        result = paired_comparison(baseline, treatment)
+
+        self.assertEqual(result["matched_cases"], 2)
+        self.assertEqual(result["mean_delta"], 1.0)
+        self.assertEqual(result["wins"], 1)
+        self.assertEqual(result["ties"], 1)
+        self.assertEqual(result["losses"], 0)
+
+    def test_paired_comparison_rejects_changed_generation_or_judge_setup(self):
+        baseline = [{
+            "case_id": "a",
+            "repo": "owner/repo",
+            "commit_id": "a" * 40,
+            "question": "question",
+            "total_score": 20,
+            "generation_config_sha256": "generation-a",
+            "judge_model": "judge-a",
+            "judge_prompt_sha256": "prompt-a",
+        }]
+        treatment = [{**baseline[0], "total_score": 21, "generation_config_sha256": "generation-b"}]
+
+        with self.assertRaisesRegex(ValueError, "different generation or judge"):
+            paired_comparison(baseline, treatment)
+
+        treatment = [{**baseline[0], "total_score": 21, "judge_base_url": "http://other.example/v1"}]
+        with self.assertRaisesRegex(ValueError, "different generation or judge"):
+            paired_comparison(baseline, treatment)
+
+        treatment = [{**baseline[0], "total_score": 21, "question": "different question"}]
+        with self.assertRaisesRegex(ValueError, "differs in question"):
+            paired_comparison(baseline, treatment)
+
+
+if __name__ == "__main__":
+    unittest.main()
