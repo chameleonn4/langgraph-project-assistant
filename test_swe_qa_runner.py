@@ -20,6 +20,7 @@ from swe_qa_io import load_jsonl
 from swe_qa_runner import (
     ModelUsageRecorder,
     _freeze_run_config,
+    _generation_config,
     _generation_failure_result,
     _completed_case_ids,
     _completed_judgments,
@@ -185,6 +186,20 @@ class EvaluationMetricTests(unittest.TestCase):
             _freeze_run_config(path, {"model": "first", "questions_sha256": "aaa"})
             with self.assertRaisesRegex(ValueError, "configuration changed"):
                 _freeze_run_config(path, {"model": "second", "questions_sha256": "aaa"})
+
+    def test_generation_config_records_retrieval_limit_and_rejects_changed_limit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            questions = Path(temp_dir) / "questions.jsonl"
+            questions.write_text("{}\n", encoding="utf-8")
+            manifest = {"repositories": []}
+            config = _generation_config(object(), questions, manifest)
+            self.assertEqual(config["max_retrieval_rounds"], 4)
+            path = Path(temp_dir) / "run.config.json"
+            _freeze_run_config(path, config)
+            with patch("swe_qa_runner.MAX_RETRIEVAL_ROUNDS", 2):
+                changed = _generation_config(object(), questions, manifest)
+            with self.assertRaisesRegex(ValueError, "configuration changed"):
+                _freeze_run_config(path, changed)
 
     def test_resume_skips_success_and_permanent_errors_but_retries_exhausted_cases(self):
         with tempfile.TemporaryDirectory() as temp_dir:

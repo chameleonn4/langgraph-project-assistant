@@ -281,12 +281,16 @@ class LLMGraphTests(unittest.TestCase):
 
         self.with_mcp_tools(run)
 
-    def test_insufficient_evidence_stops_after_two_tool_rounds(self):
+    def test_insufficient_evidence_stops_after_four_tool_rounds(self):
         async def run(tools):
             model = FakeChatModel([
                 tool_call("search_project_docs", {"query": "checkpoint"}, "search-1"),
                 "INSUFFICIENT",
                 tool_call("search_project_docs", {"query": "SQLite"}, "search-2"),
+                "INSUFFICIENT",
+                tool_call("search_project_docs", {"query": "thread_id"}, "search-3"),
+                "INSUFFICIENT",
+                tool_call("read_project_doc", {"doc_id": "README.md"}, "read-4"),
                 "INSUFFICIENT",
                 "现有项目资料不足以回答更具体的实现细节。",
             ])
@@ -295,10 +299,33 @@ class LLMGraphTests(unittest.TestCase):
                 "messages": [HumanMessage("未在资料中说明的细节是什么？")],
                 "steps": [],
             })
-            self.assertEqual(result["retrieval_round"], 2)
-            self.assertEqual(len(result["tool_results"]), 2)
+            self.assertEqual(result["retrieval_round"], 4)
+            self.assertEqual(len(result["tool_results"]), 4)
             self.assertEqual(result["answer"], "现有项目资料不足以回答更具体的实现细节。")
+            self.assertEqual(result["final_answer_attempts"], 1)
+            self.assertEqual([message.type for message in model.calls[-1]], ["system", "human"])
             self.assertEqual(model.responses, [])
+
+        self.with_mcp_tools(run)
+
+    def test_sufficient_evidence_at_third_round_stops_before_limit(self):
+        async def run(tools):
+            model = FakeChatModel([
+                tool_call("search_project_docs", {"query": "checkpoint"}, "search-1"), "INSUFFICIENT",
+                tool_call("search_project_docs", {"query": "SQLite"}, "search-2"), "INSUFFICIENT",
+                tool_call("read_project_doc", {"doc_id": "README.md"}, "read-3"), "SUFFICIENT",
+                "Checkpoints store graph state by thread_id.",
+                "must remain unused",
+            ])
+            result = await build_graph(model, tools=tools).ainvoke({
+                "messages": [HumanMessage("checkpoint 保存什么？")],
+            })
+            self.assertEqual(result["retrieval_round"], 3)
+            self.assertEqual(len(result["tool_results"]), 3)
+            self.assertEqual(result["evidence_assessment"], "sufficient")
+            self.assertEqual(result["final_answer_attempts"], 1)
+            self.assertEqual(result["answer"], "Checkpoints store graph state by thread_id.")
+            self.assertEqual(model.responses, ["must remain unused"])
 
         self.with_mcp_tools(run)
 
@@ -368,14 +395,16 @@ class LLMGraphTests(unittest.TestCase):
             model = FakeChatModel([
                 tool_call("search_project_docs", {"query": "checkpoint"}, "search-1"), "INSUFFICIENT",
                 tool_call("search_project_docs", {"query": "SQLite"}, "search-2"), "INSUFFICIENT",
+                tool_call("search_project_docs", {"query": "thread_id"}, "search-3"), "INSUFFICIENT",
+                tool_call("read_project_doc", {"doc_id": "README.md"}, "read-4"), "INSUFFICIENT",
                 tool_call("search_project_docs", {"query": "DO_NOT_EXECUTE"}, "bad-final"),
                 "现有证据不足，无法确定该细节。",
             ])
             result = await build_graph(model, tools=tools).ainvoke({
                 "messages": [HumanMessage("未记录的实现细节是什么？")],
             })
-            self.assertEqual(result["retrieval_round"], 2)
-            self.assertEqual(len(result["tool_results"]), 2)
+            self.assertEqual(result["retrieval_round"], 4)
+            self.assertEqual(len(result["tool_results"]), 4)
             self.assertEqual(result["final_answer_attempts"], 2)
             self.assertIn("不足", result["answer"])
             self.assertIn("不足", model.calls[-1][0].content)

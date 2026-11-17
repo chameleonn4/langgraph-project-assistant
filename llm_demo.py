@@ -26,7 +26,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError
 from memory import LocalEmbeddingModel, LongTermMemoryStore
 from project_docs import build_project_docs_server
 
-MAX_RETRIEVAL_ROUNDS = 2
+MAX_RETRIEVAL_ROUNDS = 4
 MAX_EVIDENCE_FILES = 20
 TOOL_PROTOCOL_PATTERN = re.compile(r"\]minimax\[|</?tool_call\b|</?invoke\b", re.IGNORECASE)
 

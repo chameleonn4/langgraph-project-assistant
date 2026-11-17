@@ -20,7 +20,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langgraph.checkpoint.memory import MemorySaver
 from langchain.mcp import MCPAdapter
 
-from llm_demo import FinalAnswerError, _has_tool_protocol, _message_text, build_graph, create_llm
+from llm_demo import MAX_RETRIEVAL_ROUNDS, FinalAnswerError, _has_tool_protocol, _message_text, build_graph, create_llm
 from llm_retry import DEFAULT_RETRY_POLICY, ModelRequestFailure, RequestRetrier, classify_model_error
 from project_docs import build_project_docs_server
 from repo_search import BaselineRepositorySearch, Fts5RepositorySearch
@@ -78,6 +78,7 @@ def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any],
         "dataset_revision": manifest.get("dataset_revision"),
         "repositories": manifest["repositories"],
         "evidence_tokens_per_call": evidence_tokens,
+        "max_retrieval_rounds": MAX_RETRIEVAL_ROUNDS,
         "primary_latency_metric": "net_latency_seconds",
         "trace_schema": 1,
         "model_retry_policy": DEFAULT_RETRY_POLICY.as_dict(),
