@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import tempfile
 import unittest
+from types import SimpleNamespace
 from contextlib import chdir
 from pathlib import Path
 from unittest.mock import patch
@@ -10,6 +12,7 @@ from unittest.mock import patch
 from project_docs import build_project_docs_server
 from repo_search import (
     BaselineRepositorySearch,
+    EvidenceChunk,
     Fts5RepositorySearch,
     _PythonChunkBuilder,
     _ast_start,
@@ -19,6 +22,24 @@ from repo_search import (
 
 
 class RepositorySearchTests(unittest.TestCase):
+    def test_budget_observer_records_omitted_blocks_without_changing_tool_text(self):
+        async def scenario(root, index, events):
+            server = build_project_docs_server(root, dynamic=True, search_index=index,
+                                               evidence_budget_chars=130, tool_observer=events.append)
+            return await server.call_tool("search_project_docs", {"query": "needle"})
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            chunks = [EvidenceChunk("1" * 16, "a.py", 1, 1, "x", "short"),
+                      EvidenceChunk("2" * 16, "b.py", 1, 100, "y", "long " * 100)]
+            index = SimpleNamespace(root=root, search=lambda query: chunks)
+            events = []
+            result = asyncio.run(scenario(root, index, events))
+            self.assertIn("short", str(result))
+            self.assertNotIn("[TRUNCATED]", str(result))
+            self.assertEqual(events[0]["omitted_ids"], ["2" * 16])
+            self.assertEqual(events[0]["returned_ids"], ["1" * 16])
+
     def test_python_chunks_keep_symbol_names_and_source_lines(self):
         source = """import asyncio
 

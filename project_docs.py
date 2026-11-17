@@ -362,6 +362,7 @@ def build_project_docs_server(
     evidence_budget_chars: int | None = None,
     evidence_budget_tokens: int | None = None,
     token_counter: Callable[[str], int] | None = None,
+    tool_observer: Callable[[dict], None] | None = None,
 ) -> FastMCP:
     """Build bounded read-only project tools; dynamic mode is used for chosen workspaces."""
 
@@ -400,6 +401,10 @@ def build_project_docs_server(
             if search_index is not None:
                 matches = search_index.search(query)
                 if not matches:
+                    if tool_observer is not None:
+                        tool_observer({"tool": "search_project_docs", "query": query,
+                                       "candidate_ids": [], "returned_ids": [], "omitted_ids": [],
+                                       "token_limit": evidence_budget_tokens, "partial_block": False})
                     return "没有在当前项目的安全资料范围内找到匹配内容。"
                 blocks = [
                     (
@@ -415,6 +420,17 @@ def build_project_docs_server(
                     token_limit=evidence_budget_tokens,
                     token_counter=token_counter,
                 )
+                if tool_observer is not None:
+                    returned_ids = re.findall(r"^\[EVIDENCE id=([0-9a-f]{16})\b", bounded, re.MULTILINE)
+                    tool_observer({
+                        "tool": "search_project_docs", "query": query,
+                        "candidate_ids": [item.evidence_id for item in matches],
+                        "returned_ids": returned_ids,
+                        "omitted_ids": [item.evidence_id for item in matches if item.evidence_id not in returned_ids],
+                        "token_limit": evidence_budget_tokens,
+                        "returned_tokens": token_counter(bounded) if token_counter else None,
+                        "partial_block": "[TRUNCATED]" in bounded,
+                    })
                 return bounded or "本轮证据预算不足以包含证据 ID。"
             result = _search_workspace(project_root, query) if dynamic else _search(project_root, query)
             return bound_evidence(result)
@@ -427,7 +443,16 @@ def build_project_docs_server(
 
         try:
             result = _read_workspace(project_root, doc_id) if dynamic else _read(project_root, doc_id)
-            return bound_evidence(result)
+            bounded = bound_evidence(result)
+            if tool_observer is not None:
+                tool_observer({
+                    "tool": "read_project_doc", "doc_id": doc_id,
+                    "character_truncated": "[资料已截断]" in result,
+                    "token_truncated": bounded != result,
+                    "token_limit": evidence_budget_tokens,
+                    "returned_tokens": token_counter(bounded) if token_counter else None,
+                })
+            return bounded
         except ValueError as exc:
             return f"读取被拒绝：{exc}"
         except UnicodeError:

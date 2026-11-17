@@ -49,6 +49,32 @@ class TimeoutNamedError(RuntimeError):
 
 
 class ModelRetryTests(unittest.TestCase):
+    def test_timing_separates_failed_attempt_success_and_actual_backoff(self):
+        elapsed = [0.0]
+
+        async def sleep(seconds):
+            elapsed[0] += seconds + 0.25
+
+        class TimedModel:
+            calls = 0
+
+            async def ainvoke(self, messages):
+                self.calls += 1
+                elapsed[0] += 2 if self.calls == 1 else 3
+                if self.calls == 1:
+                    raise TimeoutError("timeout")
+                return messages
+
+        retrier = RequestRetrier(sleep=sleep, clock=lambda: elapsed[0])
+        asyncio.run(retrier.invoke(TimedModel(), ["prompt"]))
+        self.assertEqual(retrier.failed_attempt_seconds, 2)
+        self.assertEqual(retrier.backoff_seconds, 10.25)
+        self.assertEqual([item["duration_seconds"] for item in retrier.attempt_events], [2, 3])
+        self.assertEqual(retrier.retry_events[0]["actual_wait_seconds"], 10.25)
+        retrier.reset()
+        self.assertEqual(retrier.failed_attempt_seconds + retrier.backoff_seconds, 0)
+        self.assertEqual(retrier.attempt_events, [])
+
     def test_rate_limit_uses_fixed_ten_seconds_even_when_server_header_differs(self):
         waits = []
 

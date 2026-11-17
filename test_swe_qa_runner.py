@@ -316,6 +316,31 @@ class EvaluationMetricTests(unittest.TestCase):
             self.assertEqual(results[0]["model_retry_count"], 1)
             self.assertEqual(results[0]["retry_events"][0]["wait_seconds"], 10)
             self.assertEqual(results[0]["model_request_count"], 3)
+            self.assertAlmostEqual(
+                results[0]["net_latency_seconds"] + results[0]["failed_attempt_seconds"] + results[0]["backoff_seconds"],
+                results[0]["wall_latency_seconds"], places=4,
+            )
+            self.assertEqual([item["node"] for item in results[0]["model_diagnostics"]],
+                             ["analyze", "assess_evidence", "final_answer"])
+            self.assertEqual(results[0]["tool_budget_events"][0]["query"], "checkout")
+            self.assertEqual(results[0]["tool_budget_events"][0]["token_limit"], 8000)
+            self.assertTrue(Path(results[0]["trace_file"]).is_file())
+
+    def test_summary_uses_net_time_for_all_attempted_cases_and_preserves_wall_time(self):
+        scores = score_judgment(dict.fromkeys(
+            ("correctness", "completeness", "relevance", "clarity", "reasoning"), 8,
+        ))
+        report = summarize_judgments([
+            {"case_id": "ok", "scores": scores, "latency_seconds": 72,
+             "net_latency_seconds": 2, "amortized_net_latency_seconds": 3},
+            {"case_id": "failed", "error": "empty answer", "latency_seconds": 4,
+             "net_latency_seconds": 4, "amortized_net_latency_seconds": 5},
+        ])
+        self.assertEqual(report["mean_net_latency_seconds"], 3)
+        self.assertEqual(report["mean_latency_seconds"], 3)
+        self.assertEqual(report["mean_amortized_net_latency_seconds"], 4)
+        self.assertEqual(report["mean_wall_latency_seconds"], 38)
+        self.assertEqual(report["net_timed_cases"], 2)
 
     def test_retry_exhaustion_is_recorded_and_resumed_on_next_run(self):
         with tempfile.TemporaryDirectory() as temp_dir:
