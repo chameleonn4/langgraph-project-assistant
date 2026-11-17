@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import os
 from pathlib import Path
+from typing import Callable
 
 from fastmcp import FastMCP
 
@@ -289,20 +290,134 @@ def _read_workspace_text(root: Path, doc_id: str, limit: int) -> str:
     return content
 
 
-def build_project_docs_server(root: str | Path = PROJECT_ROOT, *, dynamic: bool = False) -> FastMCP:
+def _fits_evidence_budget(
+    text: str,
+    char_limit: int | None,
+    token_limit: int | None,
+    token_counter: Callable[[str], int] | None,
+) -> bool:
+    return (
+        (char_limit is None or len(text) <= char_limit)
+        and (token_limit is None or token_counter(text) <= token_limit)
+    )
+
+
+def _fit_prefix(
+    content: str,
+    *,
+    prefix: str,
+    suffix: str,
+    char_limit: int | None,
+    token_limit: int | None,
+    token_counter: Callable[[str], int] | None,
+) -> str:
+    if _fits_evidence_budget(prefix + content, char_limit, token_limit, token_counter):
+        return prefix + content
+    low, high = 0, len(content)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _fits_evidence_budget(prefix + content[:middle] + suffix, char_limit, token_limit, token_counter):
+            low = middle
+        else:
+            high = middle - 1
+    if not _fits_evidence_budget(prefix + suffix, char_limit, token_limit, token_counter):
+        return ""
+    return prefix + content[:low] + suffix
+
+
+def _fit_evidence_blocks(
+    blocks: list[str],
+    *,
+    char_limit: int | None,
+    token_limit: int | None,
+    token_counter: Callable[[str], int] | None,
+) -> str:
+    accepted = []
+    for block in blocks:
+        candidate = "\n\n".join([*accepted, block])
+        if _fits_evidence_budget(candidate, char_limit, token_limit, token_counter):
+            accepted.append(block)
+            continue
+        if accepted:
+            break
+        header, separator, content = block.partition("\n")
+        if not separator:
+            return ""
+        return _fit_prefix(
+            content,
+            prefix=header + separator,
+            suffix="\n[TRUNCATED]",
+            char_limit=char_limit,
+            token_limit=token_limit,
+            token_counter=token_counter,
+        )
+    return "\n\n".join(accepted)
+
+
+def build_project_docs_server(
+    root: str | Path = PROJECT_ROOT,
+    *,
+    dynamic: bool = False,
+    search_index=None,
+    evidence_budget_chars: int | None = None,
+    evidence_budget_tokens: int | None = None,
+    token_counter: Callable[[str], int] | None = None,
+) -> FastMCP:
     """Build bounded read-only project tools; dynamic mode is used for chosen workspaces."""
 
     project_root = Path(root).resolve()
     if not project_root.is_dir():
         raise ValueError("项目目录不存在或不可访问。")
+    if evidence_budget_chars is not None and evidence_budget_chars < 1:
+        raise ValueError("证据字符预算必须是正整数。")
+    if evidence_budget_tokens is not None and evidence_budget_tokens < 1:
+        raise ValueError("证据 token 预算必须是正整数。")
+    if evidence_budget_tokens is not None and token_counter is None:
+        raise ValueError("设置 token 预算时必须提供 token_counter。")
+    if search_index is not None:
+        index_root = getattr(search_index, "root", None)
+        if index_root is None or Path(index_root).resolve() != project_root:
+            raise ValueError("检索索引必须绑定到当前项目根目录。")
     server = FastMCP("LangGraph Workspace Docs" if dynamic else "LangGraph Project Docs")
+
+    def bound_evidence(text: str) -> str:
+        if _fits_evidence_budget(text, evidence_budget_chars, evidence_budget_tokens, token_counter):
+            return text
+        return _fit_prefix(
+            text,
+            prefix="",
+            suffix="[TRUNCATED]",
+            char_limit=evidence_budget_chars,
+            token_limit=evidence_budget_tokens,
+            token_counter=token_counter,
+        )
 
     @server.tool
     def search_project_docs(query: str) -> str:
-        """在当前项目安全资料范围内搜索；query 最多 200 字符，最多返回 5 个匹配片段。"""
+        """在当前项目安全资料范围内搜索；query 最多 200 字符，最多返回 5 个证据块。"""
 
         try:
-            return _search_workspace(project_root, query) if dynamic else _search(project_root, query)
+            if search_index is not None:
+                matches = search_index.search(query)
+                if not matches:
+                    return "没有在当前项目的安全资料范围内找到匹配内容。"
+                blocks = [
+                    (
+                        f"[EVIDENCE id={item.evidence_id} path={item.path} "
+                        f"lines={item.start_line}-{item.end_line} symbol={item.symbol}]\n"
+                        f"{item.content}"
+                    )
+                    for item in matches
+                ]
+                bounded = _fit_evidence_blocks(
+                    blocks,
+                    char_limit=evidence_budget_chars,
+                    token_limit=evidence_budget_tokens,
+                    token_counter=token_counter,
+                )
+                return bounded or "本轮证据预算不足以包含证据 ID。"
+            result = _search_workspace(project_root, query) if dynamic else _search(project_root, query)
+            return bound_evidence(result)
         except ValueError as exc:
             return f"搜索输入无效：{exc}"
 
@@ -311,7 +426,8 @@ def build_project_docs_server(root: str | Path = PROJECT_ROOT, *, dynamic: bool 
         """读取一份项目内安全资料；doc_id 必须是搜索结果中的项目相对文件路径。"""
 
         try:
-            return _read_workspace(project_root, doc_id) if dynamic else _read(project_root, doc_id)
+            result = _read_workspace(project_root, doc_id) if dynamic else _read(project_root, doc_id)
+            return bound_evidence(result)
         except ValueError as exc:
             return f"读取被拒绝：{exc}"
         except UnicodeError:

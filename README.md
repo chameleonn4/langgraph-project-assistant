@@ -9,10 +9,21 @@ main.py                最小 StateGraph 示例
 llm_demo.py            完整状态图与命令行入口
 memory.py              本地 Embedding 和长期记忆
 project_docs.py        只读项目资料 MCP 工具
+swe_qa_eval.py         固定版本的 SWE-QA-Pro 数据与源码准备
+repo_search.py         当前搜索基线和 FTS5/BM25 分块检索
+swe_qa_runner.py       两组 Agent 运行、评分与配对比较
+swe_qa_io.py           共享 JSONL 输入校验
+llm_retry.py           模型请求错误分类与固定退避策略
+RELEASE_NOTES.md       待审核的发布说明和验证边界
 web_app.py             FastAPI 服务、账户与工作区管理
 frontend/              React / TypeScript / Vite 界面与测试
 test_llm_demo.py       状态图、记忆和 MCP 离线测试
 test_web_app.py        Web API、账户和工作区隔离测试
+test_swe_qa_eval.py    数据准备、版本固定和归档安全测试
+test_repo_search.py    分块、FTS5/BM25 和证据预算测试
+test_swe_qa_runner.py  评分、引用和图运行集成测试
+test_swe_qa_io.py      JSONL 格式与错误位置校验
+test_llm_retry.py      模型请求重试和错误分类测试
 .env.example           无密钥配置模板
 requirements.txt       Python 依赖范围
 ```
@@ -152,12 +163,47 @@ MCP  -> 返回白名单文件内容
 
 摘要、长期记忆及其阈值可以通过 `.env.example` 中列出的变量配置。原始会话写入本地 SQLite，并会作为上下文发送至配置的模型网关，请按敏感数据保管数据库和 API Key。
 
+## SWE-QA-Pro 检索对照
+
+准备脚本从固定 revision 的 `TIGER-Lab/SWE-QA-Pro-Bench` 选择每仓库 2 题，共 52 题；选择种子、问题和 commit 写入本地 `benchmark_data/swe_qa_pro/selection_manifest.json`。它也按题目中的 commit 下载 26 个 GitHub 源码归档。源码目录仅用于本机评测，不提交到 Git；归档中的符号链接会跳过并在各仓库的 `snapshot.json` 记录。
+
+```powershell
+python swe_qa_eval.py
+```
+
+对照组保留当前工作区逐行词项计分，实验组使用 SQLite FTS5 和 BM25：Python 按 AST 符号切块，Markdown 按标题切块，YAML 识别形如 `key:` 的顶层配置节；无法识别结构时按行分块。两组共用同一个 LangGraph 流程、提示词、最多两轮检索、每次工具回复最多 4,000 个模型 token，以及一致的 evidence ID 引用格式；长期记忆关闭，每题使用独立 thread。两组继承当前项目资料扫描上限（每仓库最多 1,500 个文件、30 MB 文本），结果应按这个语料边界解释。
+
+52 题是首轮开发/调试样本，脚本将另外 208 题固定为互斥留出集。根据 52 题调整检索或提示词后，不能把它们的分数当成独立最终测试成绩；正式报告前冻结实现，再用 `questions_208_heldout.jsonl` 复测。
+
+运行两个实验组（需要 `.env` 中的模型 API 配置；会产生模型调用）：
+
+```powershell
+python swe_qa_runner.py run --strategy both
+```
+
+方案和参数冻结后，在留出集运行：
+
+```powershell
+python swe_qa_runner.py run --strategy both --questions benchmark_data/swe_qa_pro/questions_208_heldout.jsonl --output-dir benchmark_data/swe_qa_pro/runs/heldout
+```
+
+结果追加保存在被忽略的 `benchmark_data/swe_qa_pro/runs/baseline.jsonl` 和 `fts5_bm25.jsonl`，可断点续跑。每个模型请求遇到网络超时、连接错误、408、409、429 或 5xx 时，客户端固定等待 10 秒并最多重试 5 次；不会按响应中的 `Retry-After` 动态改变等待时间。认证、无效请求和 context overflow 不重试。每次 API 请求的超时为 60 秒，极端情况下单个模型请求可耗时约 410 秒，延迟记录包含退避时间。输出记录题目状态、累计尝试数、请求重试轨迹及错误分类；重新运行会重试已耗尽的瞬时失败，跳过成功题和永久失败题。若进程在一题重试耗尽后退出，再次启动会从该题开头运行，之前成功的模型调用可能重复计费。设置、模型或代码改变时沿用冻结配置保护，需使用新输出目录。证据回复被 4,000 token 预算截断不视为生成失败，JSONL 会单独记录截断标记和计数。该重试策略只作用于评测 generation 和 judge，不改变普通 CLI/Web 助手；数据集及 GitHub 源码下载也不由此策略覆盖。
+
+generation 按题记录答案、工具证据、引用 ID、token 用量和耗时。judge 直接使用固定 revision 的 SWE-QA-Pro 官方 judge prompt；准备脚本会保存其来源和 SHA-256，无法取得官方提示词时会报错，不会换用本地近似版。每项评分 1–10 分，题目总分为五项求和（5–50），报告也给出 1–10 平均分。可通过 `SWE_QA_JUDGE_MODEL` 配置独立 judge 模型；未设置时沿用 `OPENAI_MODEL`。
+
+```powershell
+python swe_qa_runner.py judge --input benchmark_data/swe_qa_pro/runs/baseline.jsonl --output benchmark_data/swe_qa_pro/runs/baseline.judged.jsonl
+python swe_qa_runner.py judge --input benchmark_data/swe_qa_pro/runs/fts5_bm25.jsonl --output benchmark_data/swe_qa_pro/runs/fts5_bm25.judged.jsonl
+python swe_qa_runner.py compare --baseline benchmark_data/swe_qa_pro/runs/baseline.judged.jsonl --treatment benchmark_data/swe_qa_pro/runs/fts5_bm25.judged.jsonl --output benchmark_data/swe_qa_pro/runs/comparison.json
+```
+
+比较报告按 `case_id` 做逐题配对，包含分数差、胜/平/负、按仓库重采样的 95% bootstrap 区间、分项均值、token 和耗时。生成失败的记录保留在评分文件中，汇总按每题最后一次尝试统计，避免重试记录重复计数；质量分数与配对分差只使用成功评分的题，须同时查看完成率和失败数。引用指标只验证引用 ID 是否来自本轮工具结果，不代表引用内容已经支持对应结论；引用支持性需要另做人工审查。
+
 ## 验证
 
 ```powershell
-python -m unittest -v test_llm_demo.py
-python -m unittest -v test_web_app.py
-python -m compileall -q main.py llm_demo.py memory.py project_docs.py web_app.py test_llm_demo.py test_web_app.py
+python -m unittest discover -v
+python -m compileall -q main.py llm_demo.py memory.py project_docs.py web_app.py swe_qa_eval.py repo_search.py swe_qa_runner.py swe_qa_io.py llm_retry.py test_llm_demo.py test_web_app.py test_swe_qa_eval.py test_repo_search.py test_swe_qa_runner.py test_swe_qa_io.py test_llm_retry.py
 python -m pip check
 python main.py "StateGraph 更新示例"
 ```
@@ -172,6 +218,10 @@ npm run build
 ```
 
 离线测试通过 mock 模型和真实的本地 MCP 适配流程检查普通对话、工具选择、检索重试上限、路径限制和 checkpoint 恢复；Web 测试覆盖账户、会话和工作区隔离。它们不验证真实网关、令牌或模型下载。`python llm_demo.py --check` 可检查当前配置下的普通文本请求；原生工具调用还需通过实际项目问答验证。MCP adapter 属于 beta API，依赖升级时需要复测。
+
+## 发布源码
+
+发布内容及已知限制见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。GitHub 自动生成的源码归档仅包含 Git 中的文件；下载归档后，在解压目录按上文安装依赖即可运行，已有源码时可省略 `git clone`。`.env` 需要自行从模板配置；数据集、26 个源码快照由 `python swe_qa_eval.py` 下载；Web 页面需执行 `npm ci` 和 `npm run build` 后生成。模型权重、数据库、评测结果和前端构建产物不随源码发布。
 
 ## 组会可讲的 LangGraph 学习点
 

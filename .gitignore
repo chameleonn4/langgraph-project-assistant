@@ -39,5 +39,8 @@ coverage/
 .vscode/
 .idea/
 /deliverables/
+/benchmark_data/
+/.metrics/
+/target/
 .DS_Store
 Thumbs.db
