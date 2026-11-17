@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from unittest.mock import patch
 
@@ -302,26 +303,29 @@ DONE = 2
             finally:
                 search.close()
 
-    def test_search_index_is_exposed_through_the_existing_mcp_search_tool(self):
-        async def scenario(root: Path, index: Fts5RepositorySearch):
+    def test_relative_repository_roots_return_evidence_through_mcp(self):
+        async def scenario(root: Path, index):
             server = build_project_docs_server(root, dynamic=True, search_index=index)
             result = await server.call_tool("search_project_docs", {"query": "checkout commit"})
             return str(result)
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
+        with tempfile.TemporaryDirectory() as temp_dir, chdir(temp_dir):
+            root = Path("source")
+            root.mkdir()
             (root / "git.py").write_text(
                 "def checkout_commit(revision):\n    return revision\n", encoding="utf-8"
             )
-            index = Fts5RepositorySearch(root)
-            try:
-                text = __import__("asyncio").run(scenario(root, index))
-            finally:
-                index.close()
+            for searcher_type in (BaselineRepositorySearch, Fts5RepositorySearch):
+                with self.subTest(strategy=searcher_type.__name__):
+                    index = searcher_type(root)
+                    try:
+                        text = __import__("asyncio").run(scenario(root, index))
+                    finally:
+                        index.close()
 
-            self.assertIn("EVIDENCE id=", text)
-            self.assertIn("git.py", text)
-            self.assertIn("checkout_commit", text)
+                    self.assertIn("EVIDENCE id=", text)
+                    self.assertIn("git.py", text)
+                    self.assertIn("checkout_commit", text)
 
     def test_evidence_budget_is_applied_independently_to_each_tool_call(self):
         async def scenario(root: Path, index: Fts5RepositorySearch):

@@ -251,7 +251,7 @@ class BaselineRepositorySearch:
     """Current workspace line-scoring retrieval with evidence identifiers."""
 
     def __init__(self, root: str | Path):
-        self.root = Path(root)
+        self.root = Path(root).resolve()
 
     def search(self, query: str, *, limit: int = MAX_RESULTS) -> list[EvidenceChunk]:
         terms = _workspace_terms(query)
@@ -278,7 +278,7 @@ class Fts5RepositorySearch:
     """In-memory syntax-aware chunk index ranked with FTS5's BM25 function."""
 
     def __init__(self, root: str | Path):
-        self.root = Path(root)
+        self.root = Path(root).resolve()
         try:
             self.connection = sqlite3.connect(":memory:", check_same_thread=False)
             self.connection.execute(
