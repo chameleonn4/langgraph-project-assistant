@@ -9,15 +9,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from llm_demo import _message_text
+from llm_demo import _has_tool_protocol, _message_text
 
 
 ACTIVE_REQUEST: ContextVar[dict | None] = ContextVar("swe_qa_model_request", default=None)
-PROTOCOL_MARKERS = ("]minimax[", "<tool_call>", "</tool_call>", "<invoke name=")
-
-
 def has_tool_protocol(text: str) -> bool:
-    return any(marker in text for marker in PROTOCOL_MARKERS)
+    return _has_tool_protocol(text)
 
 
 def response_diagnosis(response: Any, raw: dict | None, node: str) -> dict:
@@ -30,11 +27,14 @@ def response_diagnosis(response: Any, raw: dict | None, node: str) -> dict:
     finish = choice.get("finish_reason") or getattr(response, "response_metadata", {}).get("finish_reason")
     calls = message.get("tool_calls") or getattr(response, "tool_calls", [])
     reason = "none"
-    if node == "final_answer":
+    if node in {"final_answer", "final_answer_correction"}:
         if has_tool_protocol(text):
             reason = "raw_tool_protocol_in_content"
+        elif text and (calls or getattr(response, "invalid_tool_calls", [])
+                       or finish in {"tool_calls", "function_call"}):
+            reason = "unexpected_tool_calls_with_text"
         elif not text:
-            if calls:
+            if calls or getattr(response, "invalid_tool_calls", []) or finish in {"tool_calls", "function_call"}:
                 reason = "empty_text_with_structured_tool_calls"
             elif finish == "length":
                 reason = "empty_text_with_length_finish"

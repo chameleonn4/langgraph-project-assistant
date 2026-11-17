@@ -20,7 +20,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langgraph.checkpoint.memory import MemorySaver
 from langchain.mcp import MCPAdapter
 
-from llm_demo import _message_text, build_graph, create_llm
+from llm_demo import FinalAnswerError, _has_tool_protocol, _message_text, build_graph, create_llm
 from llm_retry import DEFAULT_RETRY_POLICY, ModelRequestFailure, RequestRetrier, classify_model_error
 from project_docs import build_project_docs_server
 from repo_search import BaselineRepositorySearch, Fts5RepositorySearch
@@ -316,6 +316,8 @@ def _case_result(case: dict[str, Any], strategy: str, state: dict[str, Any], ela
         "answer": answer,
         "tool_results": tool_results,
         "steps": state.get("steps", []),
+        "final_answer_attempts": state.get("final_answer_attempts", 0),
+        "final_answer_issues": state.get("final_answer_issues", []),
         "retrieval_rounds": state.get("retrieval_round", 0),
         "tool_call_count": sum(len(message.tool_calls) for message in messages if isinstance(message, AIMessage)),
         "evidence_ids": evidence_ids,
@@ -356,7 +358,13 @@ def _generation_failure_result(
     tool_results: list[dict[str, Any]],
     latency_seconds: float,
 ) -> dict[str, Any]:
-    if isinstance(exc, ModelRequestFailure):
+    if isinstance(exc, FinalAnswerError):
+        status = "permanent_failed"
+        error_class = "invalid_final_answer"
+        http_status = None
+        failed_request_number = None
+        failed_request_attempts = None
+    elif isinstance(exc, ModelRequestFailure):
         status = exc.status
         error_class = exc.error_class
         http_status = exc.http_status
@@ -386,6 +394,8 @@ def _generation_failure_result(
         "http_status": http_status,
         "failed_request_number": failed_request_number,
         "failed_request_attempts": failed_request_attempts,
+        "final_answer_attempts": exc.attempts if isinstance(exc, FinalAnswerError) else 0,
+        "final_answer_issues": exc.issues if isinstance(exc, FinalAnswerError) else [],
     }
 
 
@@ -723,14 +733,15 @@ def summarize_judgments(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "mean_net_latency_seconds": round(statistics.mean(net_times), 4) if net_times else None,
         "mean_amortized_net_latency_seconds": round(statistics.mean(amortized_net_times), 4) if amortized_net_times else None,
         "mean_wall_latency_seconds": round(statistics.mean(row["latency_seconds"] for row in rows if "latency_seconds" in row), 4),
-        "empty_final_text_cases": sum(any(
+        "empty_final_text_cases": sum(bool(row.get("error")) and any(
             item["observed_cause"].startswith(("empty_text_", "raw_content_not_extracted"))
             for item in row.get("output_anomalies", [])
         ) for row in rows),
-        "raw_tool_protocol_cases": sum(any(
-            item["observed_cause"] == "raw_tool_protocol_in_content"
-            for item in row.get("output_anomalies", [])
-        ) for row in rows),
+        "raw_tool_protocol_cases": sum(_has_tool_protocol(row.get("answer") or "") for row in rows),
+        "final_response_anomaly_cases": sum(bool(row.get("output_anomalies")) for row in rows),
+        "corrected_final_answer_cases": sum(
+            bool(row.get("final_answer_issues")) and not row.get("error") for row in rows
+        ),
         "valid_citation_id_rate": round(
             statistics.mean(bool(row.get("citations", {}).get("all_valid")) for row in valid), 4
         ),

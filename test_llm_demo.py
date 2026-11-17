@@ -26,9 +26,14 @@ class FakeChatModel:
         self.responses = list(responses)
         self.calls: list[list[Any]] = []
         self.bound_tool_names: list[str] = []
+        self.bound_options: list[dict] = []
 
     def bind_tools(self, tools):
         self.bound_tool_names = [tool.name for tool in tools]
+        return self
+
+    def bind(self, **kwargs):
+        self.bound_options.append(kwargs)
         return self
 
     async def ainvoke(self, messages):
@@ -294,6 +299,102 @@ class LLMGraphTests(unittest.TestCase):
             self.assertEqual(len(result["tool_results"]), 2)
             self.assertEqual(result["answer"], "现有项目资料不足以回答更具体的实现细节。")
             self.assertEqual(model.responses, [])
+
+        self.with_mcp_tools(run)
+
+    def test_sufficient_evidence_final_answer_uses_clean_input_and_disables_tools(self):
+        async def run(tools):
+            model = FakeChatModel([
+                tool_call("search_project_docs", {"query": "checkpoint"}, "search-1"),
+                "SUFFICIENT", "Checkpoints store state.",
+            ])
+            result = await build_graph(model, tools=tools).ainvoke({
+                "messages": [HumanMessage("checkpoint 保存什么？")],
+            })
+            final_messages = model.calls[-1]
+            self.assertEqual([message.type for message in final_messages], ["system", "human"])
+            self.assertEqual(model.bound_options, [{"tool_choice": "none"}])
+            self.assertEqual(final_messages[-1].content.count('"tool_results"'), 1)
+            self.assertIn("禁止调用工具", final_messages[0].content)
+            self.assertEqual(result["final_answer_attempts"], 1)
+            self.assertEqual(result["final_answer_issues"], [])
+            self.assertEqual(result["retrieval_round"], 1)
+
+        self.with_mcp_tools(run)
+
+    def test_invalid_final_outputs_are_corrected_once_without_executing_tools(self):
+        bad_outputs = (
+            (AIMessage(content=""), "empty_text"),
+            (tool_call("search_project_docs", {"query": "DO_NOT_EXECUTE"}, "bad-final"), "tool_calls"),
+            (AIMessage(content="Unusable", tool_calls=[{
+                "name": "read_project_doc", "args": {"doc_id": "README.md"}, "id": "unexpected",
+            }]), "tool_calls"),
+            (AIMessage(content="]<]minimax[>[<tool_call>DO_NOT_EXECUTE</tool_call>"), "tool_protocol"),
+            (AIMessage(content="<invoke name=\"search_project_docs\">bad</invoke>"), "tool_protocol"),
+            (AIMessage(content="", invalid_tool_calls=[{
+                "name": "search_project_docs", "args": "{", "id": "broken", "error": "invalid JSON",
+            }]), "tool_calls"),
+        )
+
+        async def run(tools):
+            for bad_response, expected_issue in bad_outputs:
+                with self.subTest(issue=expected_issue, content=bad_response.content):
+                    nodes = []
+
+                    async def invoke(model, messages, *, node):
+                        nodes.append(node)
+                        return await model.ainvoke(messages)
+
+                    model = FakeChatModel([
+                        tool_call("search_project_docs", {"query": "checkpoint"}, "search-1"),
+                        "SUFFICIENT", bad_response, "Checkpoints store state.",
+                    ])
+                    result = await build_graph(model, tools=tools, model_invoker=invoke).ainvoke({
+                        "messages": [HumanMessage("checkpoint 保存什么？")],
+                    })
+                    self.assertEqual(result["answer"], "Checkpoints store state.")
+                    self.assertEqual(result["final_answer_attempts"], 2)
+                    self.assertEqual(result["final_answer_issues"], [expected_issue])
+                    self.assertEqual(len(result["tool_results"]), 1)
+                    self.assertEqual(nodes[-2:], ["final_answer", "final_answer_correction"])
+                    self.assertEqual(len(model.calls), 4)
+                    self.assertEqual([item.type for item in model.calls[-1]], ["system", "human"])
+                    self.assertNotIn("DO_NOT_EXECUTE", str([item.content for item in model.calls[-1]]))
+
+        self.with_mcp_tools(run)
+
+    def test_retrieval_limit_still_ends_with_answer_after_one_correction(self):
+        async def run(tools):
+            model = FakeChatModel([
+                tool_call("search_project_docs", {"query": "checkpoint"}, "search-1"), "INSUFFICIENT",
+                tool_call("search_project_docs", {"query": "SQLite"}, "search-2"), "INSUFFICIENT",
+                tool_call("search_project_docs", {"query": "DO_NOT_EXECUTE"}, "bad-final"),
+                "现有证据不足，无法确定该细节。",
+            ])
+            result = await build_graph(model, tools=tools).ainvoke({
+                "messages": [HumanMessage("未记录的实现细节是什么？")],
+            })
+            self.assertEqual(result["retrieval_round"], 2)
+            self.assertEqual(len(result["tool_results"]), 2)
+            self.assertEqual(result["final_answer_attempts"], 2)
+            self.assertIn("不足", result["answer"])
+            self.assertIn("不足", model.calls[-1][0].content)
+            self.assertEqual(model.responses, [])
+
+        self.with_mcp_tools(run)
+
+    def test_final_answer_correction_is_bounded_and_retains_failure_reasons(self):
+        async def run(tools):
+            model = FakeChatModel([
+                tool_call("search_project_docs", {"query": "checkpoint"}, "search-1"), "SUFFICIENT",
+                AIMessage(content=""), AIMessage(content="<tool_call>bad</tool_call>"), "must remain unused",
+            ])
+            with self.assertRaisesRegex(ValueError, "最终回答") as raised:
+                await build_graph(model, tools=tools).ainvoke({"messages": [HumanMessage("checkpoint？")]})
+            self.assertEqual(raised.exception.issues, ["empty_text", "tool_protocol"])
+            self.assertEqual(raised.exception.attempts, 2)
+            self.assertEqual(len(model.calls), 4)
+            self.assertEqual(model.responses, ["must remain unused"])
 
         self.with_mcp_tools(run)
 

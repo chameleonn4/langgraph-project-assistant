@@ -13,13 +13,14 @@ from langgraph.checkpoint.memory import MemorySaver
 from langchain.mcp import MCPAdapter
 from llm_retry import RequestRetrier
 
-from llm_demo import build_graph
+from llm_demo import FinalAnswerError, build_graph
 from project_docs import build_project_docs_server
 from repo_search import BaselineRepositorySearch, Fts5RepositorySearch
 from swe_qa_io import load_jsonl
 from swe_qa_runner import (
     ModelUsageRecorder,
     _freeze_run_config,
+    _generation_failure_result,
     _completed_case_ids,
     _completed_judgments,
     _repository_root,
@@ -54,6 +55,9 @@ class FakeChatModel:
         ]
 
     def bind_tools(self, _tools):
+        return self
+
+    def bind(self, **kwargs):
         return self
 
     def get_num_tokens(self, text):
@@ -137,6 +141,31 @@ class FakeRateLimitedJudgeModel:
 
 
 class EvaluationMetricTests(unittest.TestCase):
+    def test_exhausted_final_answer_is_recorded_as_a_specific_output_failure(self):
+        case = {"case_id": "invalid-final", "repo": "owner/repo", "commit_id": "a" * 40,
+                "question": "question", "answer": "reference"}
+        row = _generation_failure_result(case, "baseline", FinalAnswerError(["tool_calls", "empty_text"]), [], 2)
+        self.assertEqual(row["status"], "permanent_failed")
+        self.assertEqual(row["error_class"], "invalid_final_answer")
+        self.assertEqual(row["final_answer_issues"], ["tool_calls", "empty_text"])
+        self.assertEqual(row["final_answer_attempts"], 2)
+        self.assertIsNone(row["http_status"])
+
+    def test_corrected_output_is_counted_separately_from_final_failure(self):
+        scores = score_judgment(dict.fromkeys(
+            ("correctness", "completeness", "relevance", "clarity", "reasoning"), 8,
+        ))
+        report = summarize_judgments([{
+            "case_id": "corrected", "scores": scores, "answer": "A valid final answer.",
+            "final_answer_issues": ["empty_text"], "final_answer_attempts": 2,
+            "latency_seconds": 5, "net_latency_seconds": 5,
+            "output_anomalies": [{"observed_cause": "empty_text_with_structured_tool_calls"}],
+        }])
+        self.assertEqual(report["corrected_final_answer_cases"], 1)
+        self.assertEqual(report["final_response_anomaly_cases"], 1)
+        self.assertEqual(report["empty_final_text_cases"], 0)
+        self.assertEqual(report["raw_tool_protocol_cases"], 0)
+
     def test_usage_callback_counts_calls_absent_from_checkpoint_messages(self):
         recorder = ModelUsageRecorder()
         for name, input_tokens in (("analyze", 10), ("assess", 20), ("final", 30)):
