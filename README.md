@@ -13,6 +13,7 @@ swe_qa_eval.py         固定版本的 SWE-QA-Pro 数据与源码准备
 repo_search.py         当前搜索基线和 FTS5/BM25 分块检索
 swe_qa_runner.py       两组 Agent 运行、评分与配对比较
 swe_qa_io.py           共享 JSONL 输入校验
+llm_retry.py           模型请求错误分类与固定退避策略
 RELEASE_NOTES.md       待审核的发布说明和验证边界
 web_app.py             FastAPI 服务、账户与工作区管理
 frontend/              React / TypeScript / Vite 界面与测试
@@ -22,6 +23,7 @@ test_swe_qa_eval.py    数据准备、版本固定和归档安全测试
 test_repo_search.py    分块、FTS5/BM25 和证据预算测试
 test_swe_qa_runner.py  评分、引用和图运行集成测试
 test_swe_qa_io.py      JSONL 格式与错误位置校验
+test_llm_retry.py      模型请求重试和错误分类测试
 .env.example           无密钥配置模板
 requirements.txt       Python 依赖范围
 ```
@@ -185,7 +187,9 @@ python swe_qa_runner.py run --strategy both
 python swe_qa_runner.py run --strategy both --questions benchmark_data/swe_qa_pro/questions_208_heldout.jsonl --output-dir benchmark_data/swe_qa_pro/runs/heldout
 ```
 
-结果追加保存在被忽略的 `benchmark_data/swe_qa_pro/runs/baseline.jsonl` 和 `fts5_bm25.jsonl`，可断点续跑。generation 按题记录答案、工具证据、引用 ID、token 用量和耗时。judge 直接使用固定 revision 的 SWE-QA-Pro 官方 judge prompt；准备脚本会保存其来源和 SHA-256，无法取得官方提示词时会报错，不会换用本地近似版。每项评分 1–10 分，题目总分为五项求和（5–50），报告也给出 1–10 平均分。可通过 `SWE_QA_JUDGE_MODEL` 配置独立 judge 模型；未设置时沿用 `OPENAI_MODEL`。
+结果追加保存在被忽略的 `benchmark_data/swe_qa_pro/runs/baseline.jsonl` 和 `fts5_bm25.jsonl`，可断点续跑。每个模型请求遇到网络超时、连接错误、408、409、429 或 5xx 时，客户端固定等待 10 秒并最多重试 5 次；不会按响应中的 `Retry-After` 动态改变等待时间。认证、无效请求和 context overflow 不重试。每次 API 请求的超时为 60 秒，极端情况下单个模型请求可耗时约 410 秒，延迟记录包含退避时间。输出记录题目状态、累计尝试数、请求重试轨迹及错误分类；重新运行会重试已耗尽的瞬时失败，跳过成功题和永久失败题。若进程在一题重试耗尽后退出，再次启动会从该题开头运行，之前成功的模型调用可能重复计费。设置、模型或代码改变时沿用冻结配置保护，需使用新输出目录。证据回复被 4,000 token 预算截断不视为生成失败，JSONL 会单独记录截断标记和计数。该重试策略只作用于评测 generation 和 judge，不改变普通 CLI/Web 助手；数据集及 GitHub 源码下载也不由此策略覆盖。
+
+generation 按题记录答案、工具证据、引用 ID、token 用量和耗时。judge 直接使用固定 revision 的 SWE-QA-Pro 官方 judge prompt；准备脚本会保存其来源和 SHA-256，无法取得官方提示词时会报错，不会换用本地近似版。每项评分 1–10 分，题目总分为五项求和（5–50），报告也给出 1–10 平均分。可通过 `SWE_QA_JUDGE_MODEL` 配置独立 judge 模型；未设置时沿用 `OPENAI_MODEL`。
 
 ```powershell
 python swe_qa_runner.py judge --input benchmark_data/swe_qa_pro/runs/baseline.jsonl --output benchmark_data/swe_qa_pro/runs/baseline.judged.jsonl
@@ -199,7 +203,7 @@ python swe_qa_runner.py compare --baseline benchmark_data/swe_qa_pro/runs/baseli
 
 ```powershell
 python -m unittest discover -v
-python -m compileall -q main.py llm_demo.py memory.py project_docs.py web_app.py swe_qa_eval.py repo_search.py swe_qa_runner.py swe_qa_io.py test_llm_demo.py test_web_app.py test_swe_qa_eval.py test_repo_search.py test_swe_qa_runner.py test_swe_qa_io.py
+python -m compileall -q main.py llm_demo.py memory.py project_docs.py web_app.py swe_qa_eval.py repo_search.py swe_qa_runner.py swe_qa_io.py llm_retry.py test_llm_demo.py test_web_app.py test_swe_qa_eval.py test_repo_search.py test_swe_qa_runner.py test_swe_qa_io.py test_llm_retry.py
 python -m pip check
 python main.py "StateGraph 更新示例"
 ```

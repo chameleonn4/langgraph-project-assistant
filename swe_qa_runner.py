@@ -20,6 +20,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langchain.mcp import MCPAdapter
 
 from llm_demo import _message_text, build_graph, create_llm
+from llm_retry import DEFAULT_RETRY_POLICY, ModelRequestFailure, RequestRetrier, classify_model_error
 from project_docs import build_project_docs_server
 from repo_search import BaselineRepositorySearch, Fts5RepositorySearch
 from swe_qa_io import load_jsonl as _load_jsonl
@@ -27,6 +28,7 @@ from swe_qa_io import load_jsonl as _load_jsonl
 SCORE_FIELDS = ("correctness", "completeness", "relevance", "clarity", "reasoning")
 CITATION_PATTERN = re.compile(r"\[EVIDENCE:([0-9a-f]{16})\]", re.IGNORECASE)
 MAX_EVIDENCE_TOKENS_PER_TOOL_CALL = 4_000
+TRUNCATION_MARKERS = ("[TRUNCATED]", "本轮证据预算不足以包含证据 ID。")
 
 
 class ModelUsageRecorder(BaseCallbackHandler):
@@ -61,7 +63,10 @@ def _sha256_file(path: Path) -> str:
 
 
 def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any]) -> dict[str, Any]:
-    modules = ("llm_demo.py", "project_docs.py", "repo_search.py", "swe_qa_runner.py", "swe_qa_io.py")
+    modules = (
+        "llm_demo.py", "project_docs.py", "repo_search.py", "swe_qa_runner.py",
+        "swe_qa_io.py", "llm_retry.py",
+    )
     return {
         "model": str(getattr(llm, "model_name", "fake-model")),
         "base_url": str(getattr(llm, "openai_api_base", "fake-endpoint")),
@@ -70,6 +75,7 @@ def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any])
         "dataset_revision": manifest.get("dataset_revision"),
         "repositories": manifest["repositories"],
         "evidence_tokens_per_call": MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
+        "model_retry_policy": DEFAULT_RETRY_POLICY.as_dict(),
         "code_sha256": {name: _sha256_file(Path(__file__).with_name(name)) for name in modules},
     }
 
@@ -169,6 +175,7 @@ def _judge_config_count(
         (
             row.get("judge_model"), row.get("judge_prompt_sha256"),
             row.get("judge_base_url"), row.get("judge_temperature"),
+            json.dumps(row.get("model_retry_policy"), sort_keys=True),
         )
         for case_id in case_ids
         for row in (baseline[case_id], treatment[case_id])
@@ -217,9 +224,28 @@ def _completed_case_ids(path: Path) -> set[str]:
         return set()
     return {
         row["case_id"]
-        for row in _load_jsonl(path)
-        if row.get("case_id") and row.get("answer") and not row.get("error")
+        for row in _latest_case_rows(_load_jsonl(path))
+        if row.get("case_id") and _generation_case_is_terminal(row)
     }
+
+
+def _generation_case_is_terminal(row: dict[str, Any]) -> bool:
+    status = row.get("status")
+    if status:
+        return status in {"succeeded", "permanent_failed", "context_overflow"}
+    return bool(row.get("answer") and not row.get("error"))
+
+
+def _case_attempt_counts(rows: Iterable[dict[str, Any]]) -> dict[str, int]:
+    return {row["case_id"]: int(row.get("case_attempt", 1)) for row in rows if row.get("case_id")}
+
+
+def _truncation_metrics(tool_results: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    truncated_calls = sum(
+        any(marker in str(result.get("content", "")) for marker in TRUNCATION_MARKERS)
+        for result in tool_results
+    )
+    return {"evidence_truncated": truncated_calls > 0, "truncated_tool_call_count": truncated_calls}
 
 
 def _bootstrap_mean_interval(
@@ -291,6 +317,7 @@ def _case_result(case: dict[str, Any], strategy: str, state: dict[str, Any], ela
         "citations": citation,
         "usage": _usage(messages),
         "latency_seconds": round(elapsed, 4),
+        **_truncation_metrics(tool_results),
         "error": None,
     }
 
@@ -309,6 +336,83 @@ def _repository_root(data_dir: Path, manifest: dict[str, Any], repo: str) -> Pat
     return root
 
 
+async def _saved_tool_results(graph: Any, config: dict[str, Any]) -> list[dict[str, Any]]:
+    try:
+        snapshot = await graph.aget_state(config)
+        return snapshot.values.get("tool_results", [])
+    except Exception:
+        return []
+
+
+def _generation_failure_result(
+    case: dict[str, Any],
+    strategy: str,
+    exc: Exception,
+    tool_results: list[dict[str, Any]],
+    latency_seconds: float,
+) -> dict[str, Any]:
+    if isinstance(exc, ModelRequestFailure):
+        status = exc.status
+        error_class = exc.error_class
+        http_status = exc.http_status
+        failed_request_number = exc.request_number
+        failed_request_attempts = exc.attempts
+    else:
+        classification = classify_model_error(exc)
+        error_class = classification.error_class
+        http_status = classification.http_status
+        status = "context_overflow" if error_class == "context_overflow" else "permanent_failed"
+        failed_request_number = None
+        failed_request_attempts = None
+    return {
+        "case_id": case["case_id"],
+        "repo": case["repo"],
+        "commit_id": case["commit_id"],
+        "question": case["question"],
+        "reference_answer": case["answer"],
+        "strategy": strategy,
+        "answer": None,
+        "tool_results": tool_results,
+        **_truncation_metrics(tool_results),
+        "latency_seconds": round(latency_seconds, 4),
+        "error": str(exc),
+        "status": status,
+        "error_class": error_class,
+        "http_status": http_status,
+        "failed_request_number": failed_request_number,
+        "failed_request_attempts": failed_request_attempts,
+    }
+
+
+async def _run_case(
+    graph: Any,
+    case: dict[str, Any],
+    strategy: str,
+    retryer: RequestRetrier,
+    recorder: ModelUsageRecorder,
+) -> dict[str, Any]:
+    thread_id = f"{strategy}-{case['case_id']}"
+    config = {"configurable": {"thread_id": thread_id}, "callbacks": [recorder]}
+    started = time.perf_counter()
+    try:
+        state = await graph.ainvoke(
+            {"messages": [HumanMessage(content=case["question"])], "thread_id": thread_id},
+            config=config,
+        )
+        result = _case_result(case, strategy, state, time.perf_counter() - started)
+        result["status"] = "succeeded"
+    except Exception as exc:
+        tool_results = await _saved_tool_results(graph, config)
+        result = _generation_failure_result(
+            case, strategy, exc, tool_results, time.perf_counter() - started
+        )
+    result["usage"] = recorder.usage()
+    result["model_request_count"] = retryer.request_count
+    result["model_retry_count"] = retryer.retry_count
+    result["retry_events"] = list(retryer.retry_events)
+    return result
+
+
 async def _run_group(
     cases: list[dict[str, Any]],
     *,
@@ -317,6 +421,7 @@ async def _run_group(
     output_path: Path,
     llm: Any,
     completed: set[str],
+    case_attempts: dict[str, int],
     generation_config_sha256: str,
 ) -> None:
     remaining = [case for case in cases if case["case_id"] not in completed]
@@ -336,44 +441,22 @@ async def _run_group(
     try:
         async with MCPAdapter(server) as adapter:
             tools = await adapter.list_tools()
+            retryer = RequestRetrier()
+            checkpointer = MemorySaver()
             graph = build_graph(
                 llm,
                 tools=tools,
-                checkpointer=MemorySaver(),
+                checkpointer=checkpointer,
                 memory_store=None,
                 require_citations=True,
+                model_invoker=retryer.invoke,
             )
             for case in remaining:
+                retryer.reset()
+                case_attempt = case_attempts.get(case["case_id"], 0) + 1
                 recorder = ModelUsageRecorder()
-                config = {
-                    "configurable": {"thread_id": f"{strategy}-{case['case_id']}"},
-                    "callbacks": [recorder],
-                }
-                started = time.perf_counter()
-                try:
-                    state = await graph.ainvoke(
-                        {
-                            "messages": [HumanMessage(content=case["question"])],
-                            "thread_id": config["configurable"]["thread_id"],
-                        },
-                        config=config,
-                    )
-                    result = _case_result(case, strategy, state, time.perf_counter() - started)
-                    result["usage"] = recorder.usage()
-                except Exception as exc:
-                    result = {
-                        "case_id": case["case_id"],
-                        "repo": case["repo"],
-                        "commit_id": case["commit_id"],
-                        "question": case["question"],
-                        "reference_answer": case["answer"],
-                        "strategy": strategy,
-                        "answer": None,
-                        "tool_results": [],
-                        "usage": {"available": False},
-                        "latency_seconds": round(time.perf_counter() - started, 4),
-                        "error": f"{type(exc).__name__}: {exc}",
-                    }
+                result = await _run_case(graph, case, strategy, retryer, recorder)
+                result["case_attempt"] = case_attempt
                 result["index_build_seconds"] = index_build_seconds
                 result["generation_config_sha256"] = generation_config_sha256
                 result["amortized_latency_seconds"] = round(
@@ -382,11 +465,12 @@ async def _run_group(
                 _append_jsonl(output_path, result)
                 print(
                     f"{strategy}: {case['repo']} {case['case_id']} "
-                    f"{'failed' if result.get('error') else 'done'}",
+                    f"{result['status']}",
                     flush=True,
                 )
-                if not result.get("error"):
+                if result["status"] != "retry_exhausted":
                     completed.add(case["case_id"])
+                case_attempts[case["case_id"]] = case_attempt
     finally:
         searcher.close()
 
@@ -416,6 +500,8 @@ async def run_experiment(
     for current in strategies:
         current_output = output_dir / f"{current}.jsonl"
         completed = _completed_case_ids(current_output)
+        latest_rows = _latest_case_rows(_load_jsonl(current_output)) if current_output.exists() else []
+        case_attempts = _case_attempt_counts(latest_rows)
         groups = _case_groups(cases)
         for repo in sorted(groups):
             repo_root = _repository_root(data_dir, manifest, repo)
@@ -426,6 +512,7 @@ async def run_experiment(
                 output_path=current_output,
                 llm=llm,
                 completed=completed,
+                case_attempts=case_attempts,
                 generation_config_sha256=generation_config_sha256,
             )
 
@@ -455,6 +542,7 @@ async def judge_run(
         "judge_base_url": str(getattr(llm, "openai_api_base", "fake-endpoint")),
         "judge_prompt_sha256": hashlib.sha256(prompt_template.encode("utf-8")).hexdigest(),
         "judge_temperature": getattr(llm, "temperature", None),
+        "model_retry_policy": DEFAULT_RETRY_POLICY.as_dict(),
     }
     _freeze_run_config(
         output_path.with_suffix(output_path.suffix + ".config.json"),
@@ -463,13 +551,18 @@ async def judge_run(
             **judge_config,
         },
     )
+    retrier = RequestRetrier()
     for row in rows:
         if row["case_id"] in done:
             continue
-        result = await _judge_case(llm, row, prompt_template)
+        retrier.reset()
+        result = await _judge_case(llm, row, prompt_template, retrier)
         result.update(judge_config)
+        result["judge_request_count"] = retrier.request_count
+        result["judge_retry_count"] = retrier.retry_count
+        result["judge_retry_events"] = list(retrier.retry_events)
         _append_jsonl(output_path, result)
-        print(f"judged: {row['case_id']} {'failed' if result['judge_error'] else 'done'}", flush=True)
+        print(f"judged: {row['case_id']} {result['judge_status']}", flush=True)
 
 
 def _latest_case_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -479,27 +572,42 @@ def _latest_case_rows(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 def _completed_judgments(rows: Iterable[dict[str, Any]]) -> set[str]:
     return {
         row["case_id"] for row in _latest_case_rows(rows)
-        if row.get("error") or (row.get("scores") and not row.get("judge_error"))
+        if row.get("error")
+        or (row.get("scores") and not row.get("judge_error"))
+        or row.get("judge_status") in {
+            "permanent_failed", "context_overflow", "invalid_response", "skipped_generation_failure",
+        }
     }
 
 
-async def _judge_case(llm: Any, row: dict[str, Any], prompt_template: str) -> dict[str, Any]:
+async def _judge_case(
+    llm: Any,
+    row: dict[str, Any],
+    prompt_template: str,
+    retrier: RequestRetrier,
+) -> dict[str, Any]:
     if row.get("error") or not row.get("answer"):
         return {
             **row, "scores": None, "judge_error": None,
             "error": row.get("error") or "EmptyAnswer: generation returned no answer.",
+            "judge_status": "skipped_generation_failure",
         }
     prompt = prompt_template.format(
         question=row["question"],
         reference=row["reference_answer"],
         candidate=row["answer"],
     )
-    return await _judge_answer(llm, row, prompt)
+    return await _judge_answer(llm, row, prompt, retrier)
 
 
-async def _judge_answer(llm: Any, row: dict[str, Any], prompt: str) -> dict[str, Any]:
+async def _judge_answer(
+    llm: Any,
+    row: dict[str, Any],
+    prompt: str,
+    retrier: RequestRetrier,
+) -> dict[str, Any]:
     try:
-        response = await llm.ainvoke([HumanMessage(content=prompt)])
+        response = await retrier.invoke(llm, [HumanMessage(content=prompt)])
         scores = score_judgment(json.loads(_message_text(response)))
         return {
             **row,
@@ -507,9 +615,27 @@ async def _judge_answer(llm: Any, row: dict[str, Any], prompt: str) -> dict[str,
             "total_score": scores["total"],
             "mean_score": scores["mean"],
             "judge_error": None,
+            "judge_status": "succeeded",
+        }
+    except ModelRequestFailure as exc:
+        return {
+            **row,
+            "scores": None,
+            "judge_error": str(exc),
+            "judge_status": exc.status,
+            "judge_error_class": exc.error_class,
+            "judge_http_status": exc.http_status,
+            "judge_failed_request_number": exc.request_number,
+            "judge_failed_request_attempts": exc.attempts,
         }
     except Exception as exc:
-        return {**row, "scores": None, "judge_error": f"{type(exc).__name__}: {exc}"}
+        return {
+            **row,
+            "scores": None,
+            "judge_error": f"{type(exc).__name__}: {exc}",
+            "judge_status": "invalid_response",
+            "judge_error_class": "invalid_judge_output",
+        }
 
 
 def summarize_judgments(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
@@ -526,6 +652,22 @@ def summarize_judgments(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "scored_cases": len(valid),
         "generation_failed_cases": sum(bool(row.get("error")) for row in rows),
         "judge_failed_cases": sum(bool(row.get("judge_error")) for row in rows),
+        "generation_retry_exhausted_cases": sum(row.get("status") == "retry_exhausted" for row in rows),
+        "generation_permanent_failed_cases": sum(
+            row.get("status") in {"permanent_failed", "context_overflow"} for row in rows
+        ),
+        "judge_retry_exhausted_cases": sum(row.get("judge_status") == "retry_exhausted" for row in rows),
+        "judge_permanent_failed_cases": sum(
+            row.get("judge_status") in {"permanent_failed", "context_overflow", "invalid_response"}
+            for row in rows
+        ),
+        "evidence_truncated_cases": sum(bool(row.get("evidence_truncated")) for row in rows),
+        "mean_model_retry_count": round(
+            statistics.mean(row.get("model_retry_count", 0) for row in rows), 2
+        ),
+        "mean_judge_retry_count": round(
+            statistics.mean(row.get("judge_retry_count", 0) for row in rows), 2
+        ),
         "mean_total_score": round(statistics.mean(row["scores"]["total"] for row in valid), 4),
         "mean_score_1_to_10": round(statistics.mean(row["scores"]["mean"] for row in valid), 4),
         "dimension_means": means,

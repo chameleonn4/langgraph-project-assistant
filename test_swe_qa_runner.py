@@ -11,6 +11,7 @@ from langchain_core.outputs import ChatGeneration, LLMResult
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langchain.mcp import MCPAdapter
+from llm_retry import RequestRetrier
 
 from llm_demo import build_graph
 from project_docs import build_project_docs_server
@@ -19,7 +20,10 @@ from swe_qa_io import load_jsonl
 from swe_qa_runner import (
     ModelUsageRecorder,
     _freeze_run_config,
+    _completed_case_ids,
+    _completed_judgments,
     _repository_root,
+    _truncation_metrics,
     _usage,
     citation_report,
     judge_run,
@@ -61,6 +65,37 @@ class FakeChatModel:
         return AIMessage(content=value) if isinstance(value, str) else value
 
 
+class FakeRateLimitedChatModel(FakeChatModel):
+    def __init__(self, evidence_id: str):
+        super().__init__(evidence_id)
+        self.rate_limited_once = True
+
+    async def ainvoke(self, messages):
+        if self.rate_limited_once:
+            self.rate_limited_once = False
+            error = RuntimeError("429 rate limited")
+            error.status_code = 429
+            raise error
+        return await super().ainvoke(messages)
+
+
+class AlwaysUnavailableChatModel:
+    def __init__(self):
+        self.calls = 0
+
+    def bind_tools(self, _tools):
+        return self
+
+    def get_num_tokens(self, text):
+        return len(text.split())
+
+    async def ainvoke(self, _messages):
+        self.calls += 1
+        error = RuntimeError("503 unavailable")
+        error.status_code = 503
+        raise error
+
+
 class FakeJudgeModel:
     async def ainvoke(self, messages):
         self.prompt = messages[0].content
@@ -80,6 +115,25 @@ class InvalidFakeJudgeModel:
     async def ainvoke(self, _messages):
         self.calls += 1
         return AIMessage(content="not json")
+
+
+class FakeRateLimitedJudgeModel:
+    def __init__(self):
+        self.calls = 0
+
+    async def ainvoke(self, _messages):
+        self.calls += 1
+        if self.calls == 1:
+            error = RuntimeError("429 rate limited")
+            error.status_code = 429
+            raise error
+        return AIMessage(content=json.dumps({
+            "correctness": 8,
+            "completeness": 7,
+            "relevance": 9,
+            "clarity": 8,
+            "reasoning": 6,
+        }))
 
 
 class EvaluationMetricTests(unittest.TestCase):
@@ -102,6 +156,41 @@ class EvaluationMetricTests(unittest.TestCase):
             _freeze_run_config(path, {"model": "first", "questions_sha256": "aaa"})
             with self.assertRaisesRegex(ValueError, "configuration changed"):
                 _freeze_run_config(path, {"model": "second", "questions_sha256": "aaa"})
+
+    def test_resume_skips_success_and_permanent_errors_but_retries_exhausted_cases(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "run.jsonl"
+            path.write_text("\n".join(json.dumps(row) for row in (
+                {"case_id": "done", "status": "succeeded", "answer": "answer"},
+                {"case_id": "auth", "status": "permanent_failed", "error": "auth"},
+                {"case_id": "context", "status": "context_overflow", "error": "too long"},
+                {"case_id": "retry", "status": "retry_exhausted", "error": "429"},
+            )) + "\n", encoding="utf-8")
+
+            completed = _completed_case_ids(path)
+
+        self.assertEqual(completed, {"done", "auth", "context"})
+
+    def test_judge_resume_skips_permanent_errors_but_retries_exhausted_requests(self):
+        rows = [
+            {"case_id": "done", "judge_status": "succeeded", "scores": {"total": 40}},
+            {"case_id": "context", "judge_status": "context_overflow", "judge_error": "too long"},
+            {"case_id": "invalid", "judge_status": "invalid_response", "judge_error": "bad JSON"},
+            {"case_id": "retry", "judge_status": "retry_exhausted", "judge_error": "429"},
+        ]
+
+        completed = _completed_judgments(rows)
+
+        self.assertEqual(completed, {"done", "context", "invalid"})
+
+    def test_truncation_is_a_quality_flag_not_a_generation_failure(self):
+        metrics = _truncation_metrics([
+            {"content": "[TRUNCATED]"},
+            {"content": "本轮证据预算不足以包含证据 ID。"},
+            {"content": "complete evidence"},
+        ])
+
+        self.assertEqual(metrics, {"evidence_truncated": True, "truncated_tool_call_count": 2})
 
     def test_usage_totals_model_calls_and_handles_unavailable_metadata(self):
         messages = [
@@ -193,9 +282,17 @@ class EvaluationMetricTests(unittest.TestCase):
             }]}), encoding="utf-8")
             output_dir = data_dir / "runs"
             evidence_id = BaselineRepositorySearch(repo_root).search("checkout")[0].evidence_id
-            fake_model = FakeChatModel(evidence_id)
+            fake_model = FakeRateLimitedChatModel(evidence_id)
 
-            with patch("swe_qa_runner.create_llm", return_value=fake_model):
+            async def no_wait(_seconds):
+                return None
+
+            def fast_retrier():
+                return RequestRetrier(sleep=no_wait)
+
+            with patch("swe_qa_runner.create_llm", return_value=fake_model), patch(
+                "swe_qa_runner.RequestRetrier", side_effect=fast_retrier
+            ):
                 asyncio.run(run_experiment(
                     strategy="baseline",
                     questions_path=questions,
@@ -215,6 +312,60 @@ class EvaluationMetricTests(unittest.TestCase):
             self.assertEqual(results[0]["answer"], f"The function checks the revision [EVIDENCE:{evidence_id}].")
             self.assertTrue(results[0]["citations"]["all_valid"])
             self.assertEqual(results[0]["error"], None)
+            self.assertEqual(results[0]["status"], "succeeded")
+            self.assertEqual(results[0]["model_retry_count"], 1)
+            self.assertEqual(results[0]["retry_events"][0]["wait_seconds"], 10)
+            self.assertEqual(results[0]["model_request_count"], 3)
+
+    def test_retry_exhaustion_is_recorded_and_resumed_on_next_run(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            data_dir = root / "prepared"
+            repo_root = data_dir / "repositories" / "owner__repo" / "source"
+            repo_root.mkdir(parents=True)
+            commit_id = "a" * 40
+            (repo_root.parent / "snapshot.json").write_text(json.dumps({
+                "repo": "owner/repo", "commit_id": commit_id,
+            }), encoding="utf-8")
+            case = {
+                "case_id": "case-503", "repo": "owner/repo", "commit_id": commit_id,
+                "question": "How does checkout work?", "answer": "It checks out a revision.",
+            }
+            questions = data_dir / "questions.jsonl"
+            questions.write_text(json.dumps(case) + "\n", encoding="utf-8")
+            manifest = data_dir / "selection_manifest.json"
+            manifest.write_text(json.dumps({"repositories": [{
+                "repo": "owner/repo", "commit_id": commit_id,
+                "snapshot_path": "repositories/owner__repo/source",
+            }]}), encoding="utf-8")
+            output_dir = data_dir / "runs"
+
+            async def no_wait(_seconds):
+                return None
+
+            def fast_retrier():
+                return RequestRetrier(sleep=no_wait)
+
+            models = [AlwaysUnavailableChatModel(), AlwaysUnavailableChatModel()]
+            for model in models:
+                with patch("swe_qa_runner.create_llm", return_value=model), patch(
+                    "swe_qa_runner.RequestRetrier", side_effect=fast_retrier
+                ):
+                    asyncio.run(run_experiment(
+                        strategy="baseline",
+                        questions_path=questions,
+                        manifest_path=manifest,
+                        output_path=output_dir,
+                    ))
+
+            rows = load_jsonl(output_dir / "baseline.jsonl")
+            self.assertEqual(len(rows), 2)
+            self.assertEqual([row["case_attempt"] for row in rows], [1, 2])
+            self.assertEqual([row["status"] for row in rows], ["retry_exhausted"] * 2)
+            self.assertEqual([row["model_retry_count"] for row in rows], [5, 5])
+            self.assertEqual([row["model_request_count"] for row in rows], [1, 1])
+            self.assertEqual([row["failed_request_attempts"] for row in rows], [6, 6])
+            self.assertEqual([model.calls for model in models], [6, 6])
 
     def test_judge_run_formats_reference_and_persists_official_dimensions(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -252,7 +403,7 @@ class EvaluationMetricTests(unittest.TestCase):
             self.assertEqual(result["total_score"], 38)
             self.assertTrue(output.with_suffix(output.suffix + ".config.json").is_file())
 
-    def test_judge_failure_is_recorded_and_can_be_retried(self):
+    def test_judge_retries_transient_api_failure_and_records_attempt(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             input_path = root / "run.jsonl"
@@ -266,19 +417,45 @@ class EvaluationMetricTests(unittest.TestCase):
             prompt_path = root / "judge.txt"
             prompt_path.write_text("{question} {reference} {candidate}", encoding="utf-8")
             output_path = root / "judged.jsonl"
-            invalid = InvalidFakeJudgeModel()
-            with patch("swe_qa_runner._judge_model", return_value=invalid):
+            async def no_wait(_seconds):
+                return None
+
+            def fast_retrier():
+                return RequestRetrier(sleep=no_wait)
+
+            model = FakeRateLimitedJudgeModel()
+            with patch("swe_qa_runner._judge_model", return_value=model), patch(
+                "swe_qa_runner.RequestRetrier", side_effect=fast_retrier
+            ):
                 asyncio.run(judge_run(input_path=input_path, prompt_path=prompt_path, output_path=output_path))
             row = load_jsonl(output_path)[0]
-            self.assertIn("JSONDecodeError", row["judge_error"])
-            self.assertIsNone(row["scores"])
+            self.assertEqual(row["judge_status"], "succeeded")
+            self.assertEqual(row["judge_retry_count"], 1)
+            self.assertEqual(row["judge_retry_events"][0]["wait_seconds"], 10)
+            self.assertEqual(row["judge_request_count"], 1)
+            self.assertEqual(row["scores"]["total"], 38)
+            self.assertEqual(model.calls, 2)
 
-            good = FakeJudgeModel()
-            with patch("swe_qa_runner._judge_model", return_value=good):
-                asyncio.run(judge_run(input_path=input_path, prompt_path=prompt_path, output_path=output_path))
-            rows = load_jsonl(output_path)
-            self.assertEqual(len(rows), 2)
-            self.assertEqual(rows[-1]["scores"]["total"], 38)
+    def test_permanent_judge_output_error_is_not_retried_after_resume(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            input_path = root / "run.jsonl"
+            input_path.write_text(json.dumps({
+                "case_id": "case-invalid", "question": "question",
+                "reference_answer": "reference", "answer": "candidate",
+            }) + "\n", encoding="utf-8")
+            prompt_path = root / "judge.txt"
+            prompt_path.write_text("{question} {reference} {candidate}", encoding="utf-8")
+            output_path = root / "judged.jsonl"
+            invalid = InvalidFakeJudgeModel()
+
+            with patch("swe_qa_runner._judge_model", return_value=invalid):
+                for _ in range(2):
+                    asyncio.run(judge_run(input_path=input_path, prompt_path=prompt_path, output_path=output_path))
+
+            row = load_jsonl(output_path)[0]
+            self.assertEqual(row["judge_status"], "invalid_response")
+            self.assertEqual(invalid.calls, 1)
 
     def test_judge_preserves_generation_failures_without_calling_model(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -337,6 +514,8 @@ class EvaluationMetricTests(unittest.TestCase):
         self.assertEqual(summary["scored_cases"], 1)
         self.assertEqual(summary["generation_failed_cases"], 1)
         self.assertEqual(summary["judge_failed_cases"], 0)
+        self.assertEqual(summary["mean_model_retry_count"], 0)
+        self.assertEqual(summary["mean_judge_retry_count"], 0)
 
     def test_cli_dispatches_run_and_judge_commands_without_running_network(self):
         def run_coroutine(coroutine):
