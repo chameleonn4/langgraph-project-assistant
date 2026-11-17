@@ -196,8 +196,7 @@ class EvaluationMetricTests(unittest.TestCase):
             self.assertEqual(config["max_retrieval_rounds"], 4)
             path = Path(temp_dir) / "run.config.json"
             _freeze_run_config(path, config)
-            with patch("swe_qa_runner.MAX_RETRIEVAL_ROUNDS", 2):
-                changed = _generation_config(object(), questions, manifest)
+            changed = _generation_config(object(), questions, manifest, max_retrieval_rounds=2)
             with self.assertRaisesRegex(ValueError, "configuration changed"):
                 _freeze_run_config(path, changed)
 
@@ -597,8 +596,11 @@ class EvaluationMetricTests(unittest.TestCase):
         with patch("swe_qa_runner.run_experiment", new_callable=AsyncMock) as run, patch(
             "swe_qa_runner.asyncio.run", side_effect=run_coroutine
         ):
-            self.assertEqual(main(["run", "--strategy", "baseline"]), 0)
+            self.assertEqual(main(["run", "--strategy", "baseline", "--evidence-tokens", "4000",
+                                   "--max-retrieval-rounds", "2"]), 0)
             run.assert_awaited_once()
+            self.assertEqual(run.await_args.kwargs["evidence_tokens"], 4000)
+            self.assertEqual(run.await_args.kwargs["max_retrieval_rounds"], 2)
 
         with patch("swe_qa_runner.judge_run", new_callable=AsyncMock) as judge, patch(
             "swe_qa_runner.asyncio.run", side_effect=run_coroutine

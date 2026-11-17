@@ -206,9 +206,12 @@ def build_graph(
     summary_recent_messages: int = 12,
     require_citations: bool = False,
     model_invoker: Callable[..., Awaitable[Any]] | None = None,
+    max_retrieval_rounds: int = MAX_RETRIEVAL_ROUNDS,
 ):
     """Compile the explicit plan → tools → evidence-check graph."""
 
+    if type(max_retrieval_rounds) is not int or max_retrieval_rounds < 1:
+        raise ValueError("max_retrieval_rounds must be a positive integer.")
     tool_names = {tool.name for tool in tools}
     expected_tools = {"search_project_docs", "read_project_doc"}
     if tool_names != expected_tools:
@@ -521,7 +524,7 @@ def build_graph(
         return "execute_tools" if last_ai and last_ai.tool_calls else "summarize"
 
     def route_after_assessment(state: ConversationState) -> Literal["final_answer", "plan_followup"]:
-        if state.get("evidence_assessment") == "sufficient" or state.get("retrieval_round", 0) >= MAX_RETRIEVAL_ROUNDS:
+        if state.get("evidence_assessment") == "sufficient" or state.get("retrieval_round", 0) >= max_retrieval_rounds:
             return "final_answer"
         return "plan_followup"
 

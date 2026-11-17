@@ -329,6 +329,30 @@ class LLMGraphTests(unittest.TestCase):
 
         self.with_mcp_tools(run)
 
+    def test_configured_two_round_limit_is_independent_of_four_round_default(self):
+        async def run(tools):
+            for limit in (2, 4):
+                with self.subTest(limit=limit):
+                    responses = []
+                    for number in range(limit):
+                        responses.extend([
+                            tool_call("search_project_docs", {"query": "checkpoint"}, f"search-{number}"),
+                            "INSUFFICIENT",
+                        ])
+                    model = FakeChatModel([*responses, "现有证据不足，无法确定。", "must remain unused"])
+                    result = await build_graph(model, tools=tools, max_retrieval_rounds=limit).ainvoke({
+                        "messages": [HumanMessage("未记录的细节？")],
+                    })
+                    self.assertEqual(result["retrieval_round"], limit)
+                    self.assertEqual(result["final_answer_attempts"], 1)
+                    self.assertEqual(result["answer"], "现有证据不足，无法确定。")
+                    self.assertEqual(model.responses, ["must remain unused"])
+            for invalid in (0, -1, True, 2.5):
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    build_graph(FakeChatModel([]), tools=tools, max_retrieval_rounds=invalid)
+
+        self.with_mcp_tools(run)
+
     def test_sufficient_evidence_final_answer_uses_clean_input_and_disables_tools(self):
         async def run(tools):
             model = FakeChatModel([

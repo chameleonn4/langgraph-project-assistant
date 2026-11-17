@@ -65,7 +65,8 @@ def _sha256_file(path: Path) -> str:
 
 
 def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any],
-                       evidence_tokens: int = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL) -> dict[str, Any]:
+                       evidence_tokens: int = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
+                       max_retrieval_rounds: int = MAX_RETRIEVAL_ROUNDS) -> dict[str, Any]:
     modules = (
         "llm_demo.py", "project_docs.py", "repo_search.py", "swe_qa_runner.py",
         "swe_qa_io.py", "llm_retry.py", "swe_qa_trace.py",
@@ -78,7 +79,7 @@ def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any],
         "dataset_revision": manifest.get("dataset_revision"),
         "repositories": manifest["repositories"],
         "evidence_tokens_per_call": evidence_tokens,
-        "max_retrieval_rounds": MAX_RETRIEVAL_ROUNDS,
+        "max_retrieval_rounds": max_retrieval_rounds,
         "primary_latency_metric": "net_latency_seconds",
         "trace_schema": 1,
         "model_retry_policy": DEFAULT_RETRY_POLICY.as_dict(),
@@ -460,6 +461,7 @@ async def _run_group(
     case_attempts: dict[str, int],
     generation_config_sha256: str,
     evidence_tokens: int = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
+    max_retrieval_rounds: int = MAX_RETRIEVAL_ROUNDS,
 ) -> None:
     remaining = [case for case in cases if case["case_id"] not in completed]
     if not remaining:
@@ -489,6 +491,7 @@ async def _run_group(
                 memory_store=None,
                 require_citations=True,
                 model_invoker=trace.invoke,
+                max_retrieval_rounds=max_retrieval_rounds,
             )
             for case in remaining:
                 retryer.reset()
@@ -529,11 +532,14 @@ async def run_experiment(
     output_path: Path,
     model_name: str | None = None,
     evidence_tokens: int = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
+    max_retrieval_rounds: int = MAX_RETRIEVAL_ROUNDS,
 ) -> None:
     if strategy not in {"baseline", "fts5_bm25", "both"}:
         raise ValueError("strategy must be baseline, fts5_bm25, or both.")
     if type(evidence_tokens) is not int or evidence_tokens < 1:
         raise ValueError("evidence_tokens must be a positive integer.")
+    if type(max_retrieval_rounds) is not int or max_retrieval_rounds < 1:
+        raise ValueError("max_retrieval_rounds must be a positive integer.")
     cases = _load_jsonl(questions_path)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     data_dir = manifest_path.parent
@@ -543,7 +549,7 @@ async def run_experiment(
         "request": [log_http_request], "response": [log_http_response],
     }) as http_client:
         llm = create_llm(model_override=model_name, temperature=0, http_async_client=http_client)
-        generation_config = _generation_config(llm, questions_path, manifest, evidence_tokens)
+        generation_config = _generation_config(llm, questions_path, manifest, evidence_tokens, max_retrieval_rounds)
         _freeze_run_config(output_dir / "generation.config.json", generation_config)
         generation_config_sha256 = hashlib.sha256(
             json.dumps(generation_config, sort_keys=True).encode("utf-8")
@@ -567,6 +573,7 @@ async def run_experiment(
                     case_attempts=case_attempts,
                     generation_config_sha256=generation_config_sha256,
                     evidence_tokens=evidence_tokens,
+                    max_retrieval_rounds=max_retrieval_rounds,
                 )
 
 
@@ -764,6 +771,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--output-dir", type=Path, default=Path("benchmark_data/swe_qa_pro/runs"))
     run.add_argument("--model", default=None, help="Override OPENAI_MODEL for generation")
     run.add_argument("--evidence-tokens", type=int, default=MAX_EVIDENCE_TOKENS_PER_TOOL_CALL)
+    run.add_argument("--max-retrieval-rounds", type=int, default=MAX_RETRIEVAL_ROUNDS)
 
     judge = subparsers.add_parser("judge", help="Score one run with the pinned official rubric")
     judge.add_argument("--input", type=Path, required=True)
@@ -792,6 +800,7 @@ def _run_command(args: argparse.Namespace) -> int:
         output_path=args.output_dir,
         model_name=args.model,
         evidence_tokens=args.evidence_tokens,
+        max_retrieval_rounds=args.max_retrieval_rounds,
     ))
     return 0
 
