@@ -59,6 +59,21 @@ class RequestBudgetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "context window exceeded"):
             self.budget([]).fit(SimpleNamespace(kwargs={}), [HumanMessage("Q"*6000)], node="analyze")
 
+    def test_real_mcp_text_block_history_is_trimmed_with_pairing_intact(self):
+        call = AIMessage(content="", tool_calls=[{"id": "mcp", "name": "search_project_docs", "args": {}}])
+        original = [{"type": "text", "text": "old evidence "*3000},
+                    {"type": "text", "text": "new evidence "*2000}]
+        tool = ToolMessage(content=original, tool_call_id="mcp")
+        events = []
+        messages = [SystemMessage("instructions"), call, tool, HumanMessage("question")]
+        fitted = self.budget(events).fit(SimpleNamespace(kwargs={}), messages, node="plan_followup")
+        self.assertTrue(events[-1]["fits"])
+        self.assertTrue(events[-1]["truncated"])
+        self.assertEqual(fitted[2].tool_call_id, fitted[1].tool_calls[0]["id"])
+        self.assertEqual(fitted[2].content[0]["text"], TRUNCATION_NOTICE)
+        self.assertEqual(tool.content, original)
+        self.assertLessEqual(events[-1]["estimated_input_tokens"]+500, 5000)
+
     def test_invalid_budget_reserve_rejected(self):
         with self.assertRaises(ValueError):
             RequestBudget(1000, len, output_tokens=900, safety_margin_tokens=200)

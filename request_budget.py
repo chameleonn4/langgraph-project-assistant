@@ -51,7 +51,11 @@ class RequestBudget:
         candidates = []
         for index, message in enumerate(fitted):
             if isinstance(message, ToolMessage) and isinstance(message.content, str):
-                candidates.append((index, None, message, message.content))
+                candidates.append((index, None, message, "content", message.content))
+            elif isinstance(message, ToolMessage) and isinstance(message.content, list):
+                for block in message.content:
+                    if isinstance(block, dict) and isinstance(block.get("text"), str):
+                        candidates.append((index, None, block, "text", block["text"]))
             elif isinstance(message, HumanMessage) and node in {
                 "assess_evidence", "final_answer", "final_answer_correction",
             }:
@@ -64,7 +68,7 @@ class RequestBudget:
                 structured.append((message, payload))
                 for record_index, record in enumerate(payload["tool_results"]):
                     if isinstance(record, dict) and isinstance(record.get("content"), str):
-                        candidates.append((index, record_index, record, record["content"]))
+                        candidates.append((index, record_index, record, "content", record["content"]))
 
         options = dict(getattr(runnable, "kwargs", {}))
         options["max_tokens"] = self.output_tokens
@@ -76,40 +80,41 @@ class RequestBudget:
             local_tokens = self.token_counter(json.dumps(payload, ensure_ascii=False))
             return math.ceil(local_tokens * self.estimate_multiplier) + self.safety_margin_tokens
 
-        def replace(target, text):
+        def replace(target, field, text):
             if isinstance(target, dict):
-                target["content"] = text
+                target[field] = text
             else:
-                target.content = text
+                setattr(target, field, text)
 
         before = estimate()
         input_limit = self.context_tokens - self.output_tokens
         changes = []
         current = before
-        for message_index, record_index, target, original in candidates:
+        for message_index, record_index, target, field, original in candidates:
             if current <= input_limit:
                 break
-            replace(target, TRUNCATION_NOTICE)
+            replace(target, field, TRUNCATION_NOTICE)
             current = estimate()
             if current <= input_limit:
                 low, high = 0, len(original)
                 while low < high:
                     middle = (low + high + 1) // 2
-                    replace(target, original[:middle] + TRUNCATION_NOTICE)
+                    replace(target, field, original[:middle] + TRUNCATION_NOTICE)
                     if estimate() <= input_limit:
                         low = middle
                     else:
                         high = middle - 1
                 retained = original[:low] + TRUNCATION_NOTICE
-                replace(target, retained)
+                replace(target, field, retained)
             else:
                 retained = TRUNCATION_NOTICE
-            if isinstance(target, dict):
+            if isinstance(target, dict) and field == "content":
                 # IDs for omitted search blocks must not survive in the metadata.
                 target["evidence_ids"] = list(dict.fromkeys(re.findall(
                     r"^\[EVIDENCE id=([0-9a-f]{16})\b", retained, re.MULTILINE,
                 )))
             changes.append({"message_index": message_index, "record_index": record_index,
+                            "content_field": field,
                             "original_characters": len(original),
                             "retained_characters": len(retained),
                             "original_tokens": self.token_counter(original),
