@@ -80,6 +80,7 @@ CONTEXT_OVERFLOW_MARKERS = (
     "context_length_exceeded",
     "maximum context length",
     "context window exceeded",
+    "context window exceeds limit",
     "prompt is too long",
     "too many tokens for model",
 )

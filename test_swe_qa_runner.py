@@ -221,6 +221,31 @@ class EvaluationMetricTests(unittest.TestCase):
             self.assertEqual(config["max_retrieval_rounds"], 10)
             self.assertEqual(config["max_history_messages"], 20)
 
+    def test_generation_config_and_cli_freeze_complete_request_budget(self):
+        from swe_qa_runner import _parser
+        args = _parser().parse_args(["run", "--strategy", "both", "--unbounded-evidence",
+                                    "--request-context-tokens", "131072",
+                                    "--max-retrieval-rounds", "10", "--max-history-messages", "20"])
+        self.assertEqual(args.request_context_tokens, 131072)
+        self.assertEqual(args.reserved_output_tokens, 8192)
+        self.assertTrue(args.unbounded_evidence)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            questions = Path(temp_dir) / "questions.jsonl"
+            questions.write_text("{}\n", encoding="utf-8")
+            config = _generation_config(object(), questions, {"repositories": []},
+                evidence_tokens=None, request_context_tokens=args.request_context_tokens,
+                reserved_output_tokens=args.reserved_output_tokens)
+            self.assertEqual(config["request_budget"]["context_tokens"], 131072)
+            self.assertEqual(config["request_budget"]["reserved_output_tokens"], 8192)
+            self.assertIsNone(config["request_budget"]["character_limit"])
+            self.assertIn("request_budget.py", config["code_sha256"])
+            frozen = Path(temp_dir) / "config.json"
+            _freeze_run_config(frozen, config)
+            changed = _generation_config(object(), questions, {"repositories": []},
+                evidence_tokens=None, request_context_tokens=100000)
+            with self.assertRaisesRegex(ValueError, "configuration changed"):
+                _freeze_run_config(frozen, changed)
+
     def test_resume_skips_success_and_permanent_errors_but_retries_exhausted_cases(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "run.jsonl"

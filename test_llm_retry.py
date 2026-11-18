@@ -131,6 +131,13 @@ class ModelRetryTests(unittest.TestCase):
         self.assertEqual(failure.status, "permanent_failed")
         self.assertEqual(failure.retry_count, 0)
 
+    def test_provider_context_window_phrase_is_classified_as_overflow(self):
+        error = FakeStatusError(400, {"error": {"message":
+            "litellm.BadRequestError: invalid params, context window exceeds limit (2013)"}})
+        classification = classify_model_error(error)
+        self.assertEqual(classification.error_class, "context_overflow")
+        self.assertFalse(classification.retryable)
+
     def test_http_status_categories_are_explicit(self):
         expectations = {
             408: ("request_timeout", True),

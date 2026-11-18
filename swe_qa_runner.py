@@ -24,6 +24,7 @@ from llm_demo import DEFAULT_MAX_HISTORY_MESSAGES, MAX_RETRIEVAL_ROUNDS, FinalAn
 from llm_retry import DEFAULT_RETRY_POLICY, ModelRequestFailure, RequestRetrier, classify_model_error
 from project_docs import build_project_docs_server
 from repo_search import BaselineRepositorySearch, Fts5RepositorySearch
+from request_budget import DEFAULT_OUTPUT_TOKENS, RequestBudget
 from swe_qa_io import load_jsonl as _load_jsonl
 from swe_qa_trace import EvaluationTrace, log_http_request, log_http_response
 
@@ -67,10 +68,12 @@ def _sha256_file(path: Path) -> str:
 def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any],
                        evidence_tokens: int | None = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
                        max_retrieval_rounds: int = MAX_RETRIEVAL_ROUNDS,
-                       max_history_messages: int = DEFAULT_MAX_HISTORY_MESSAGES) -> dict[str, Any]:
+                       max_history_messages: int = DEFAULT_MAX_HISTORY_MESSAGES,
+                       request_context_tokens: int | None = None,
+                       reserved_output_tokens: int = DEFAULT_OUTPUT_TOKENS) -> dict[str, Any]:
     modules = (
         "llm_demo.py", "project_docs.py", "repo_search.py", "swe_qa_runner.py",
-        "swe_qa_io.py", "llm_retry.py", "swe_qa_trace.py",
+        "swe_qa_io.py", "llm_retry.py", "swe_qa_trace.py", "request_budget.py",
     )
     return {
         "model": str(getattr(llm, "model_name", "fake-model")),
@@ -87,6 +90,9 @@ def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any],
         "indexed_corpus_scan_limit_bytes": None,
         "max_retrieval_rounds": max_retrieval_rounds,
         "max_history_messages": max_history_messages,
+        "request_budget": RequestBudget(request_context_tokens, lambda _: 0,
+                                         output_tokens=reserved_output_tokens).as_dict()
+                          if request_context_tokens is not None else None,
         "primary_latency_metric": "net_latency_seconds",
         "trace_schema": 1,
         "model_retry_policy": DEFAULT_RETRY_POLICY.as_dict(),
@@ -449,6 +455,8 @@ async def _run_case(
         result["output_anomalies"] = [item for item in trace.diagnostics if item["observed_cause"] != "none"]
         result["trace_file"] = str(trace.path)
         result["tool_budget_events"] = list(trace.tool_events)
+        result["request_budget_events"] = list(trace.request_budget_events)
+        result["request_budget_truncated"] = any(e["truncated"] for e in trace.request_budget_events)
         result["search_budget_omitted_chunks"] = sum(len(item.get("omitted_ids", [])) for item in trace.tool_events)
         trace.write("case_end", status=result["status"], error=result.get("error"),
                     steps=result["steps"], retrieval_rounds=result["retrieval_rounds"],
@@ -470,6 +478,8 @@ async def _run_group(
     evidence_tokens: int | None = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
     max_retrieval_rounds: int = MAX_RETRIEVAL_ROUNDS,
     max_history_messages: int = DEFAULT_MAX_HISTORY_MESSAGES,
+    request_context_tokens: int | None = None,
+    reserved_output_tokens: int = DEFAULT_OUTPUT_TOKENS,
 ) -> None:
     remaining = [case for case in cases if case["case_id"] not in completed]
     if not remaining:
@@ -501,6 +511,9 @@ async def _run_group(
                 model_invoker=trace.invoke,
                 max_retrieval_rounds=max_retrieval_rounds,
                 max_history_messages=max_history_messages,
+                request_budget=RequestBudget(request_context_tokens, llm.get_num_tokens,
+                    output_tokens=reserved_output_tokens, observer=trace.observe_request_budget)
+                    if request_context_tokens is not None else None,
             )
             for case in remaining:
                 retryer.reset()
@@ -543,6 +556,8 @@ async def run_experiment(
     evidence_tokens: int | None = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
     max_retrieval_rounds: int = MAX_RETRIEVAL_ROUNDS,
     max_history_messages: int = DEFAULT_MAX_HISTORY_MESSAGES,
+    request_context_tokens: int | None = None,
+    reserved_output_tokens: int = DEFAULT_OUTPUT_TOKENS,
 ) -> None:
     if strategy not in {"baseline", "fts5_bm25", "both"}:
         raise ValueError("strategy must be baseline, fts5_bm25, or both.")
@@ -552,6 +567,8 @@ async def run_experiment(
         raise ValueError("max_retrieval_rounds must be a positive integer.")
     if type(max_history_messages) is not int or max_history_messages < 1:
         raise ValueError("max_history_messages must be a positive integer.")
+    if request_context_tokens is not None:
+        RequestBudget(request_context_tokens, lambda _: 0, output_tokens=reserved_output_tokens)
     cases = _load_jsonl(questions_path)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     data_dir = manifest_path.parent
@@ -562,7 +579,8 @@ async def run_experiment(
     }) as http_client:
         llm = create_llm(model_override=model_name, temperature=0, http_async_client=http_client)
         generation_config = _generation_config(llm, questions_path, manifest, evidence_tokens,
-                                              max_retrieval_rounds, max_history_messages)
+                                              max_retrieval_rounds, max_history_messages,
+                                              request_context_tokens, reserved_output_tokens)
         _freeze_run_config(output_dir / "generation.config.json", generation_config)
         generation_config_sha256 = hashlib.sha256(
             json.dumps(generation_config, sort_keys=True).encode("utf-8")
@@ -588,6 +606,8 @@ async def run_experiment(
                     evidence_tokens=evidence_tokens,
                     max_retrieval_rounds=max_retrieval_rounds,
                     max_history_messages=max_history_messages,
+                    request_context_tokens=request_context_tokens,
+                    reserved_output_tokens=reserved_output_tokens,
                 )
 
 
@@ -789,6 +809,9 @@ def _parser() -> argparse.ArgumentParser:
                      help="Disable local character/token limits on retrieved file evidence")
     run.add_argument("--max-retrieval-rounds", type=int, default=MAX_RETRIEVAL_ROUNDS)
     run.add_argument("--max-history-messages", type=int, default=DEFAULT_MAX_HISTORY_MESSAGES)
+    run.add_argument("--request-context-tokens", type=int, default=None,
+                     help="Budget for the complete request, including reserved output")
+    run.add_argument("--reserved-output-tokens", type=int, default=DEFAULT_OUTPUT_TOKENS)
 
     judge = subparsers.add_parser("judge", help="Score one run with the pinned official rubric")
     judge.add_argument("--input", type=Path, required=True)
@@ -819,6 +842,8 @@ def _run_command(args: argparse.Namespace) -> int:
         evidence_tokens=None if args.unbounded_evidence else args.evidence_tokens,
         max_retrieval_rounds=args.max_retrieval_rounds,
         max_history_messages=args.max_history_messages,
+        request_context_tokens=args.request_context_tokens,
+        reserved_output_tokens=args.reserved_output_tokens,
     ))
     return 0
 

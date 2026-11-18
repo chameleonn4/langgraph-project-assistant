@@ -100,6 +100,7 @@ class EvaluationTrace:
         self.identity = identity
         self.diagnostics: list[dict] = []
         self.tool_events: list[dict] = []
+        self.request_budget_events: list[dict] = []
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.write("case_start")
 
@@ -113,6 +114,10 @@ class EvaluationTrace:
         with self._lock:
             self.tool_events.append(event)
         self.write("tool_budget", **event)
+
+    def observe_request_budget(self, event: dict) -> None:
+        self.request_budget_events.append(event)
+        self.write("request_budget", **event)
 
     async def invoke(self, runnable, messages, *, node: str):
         identity = {"node": node, "request_number": self.retryer.request_count + 1}
