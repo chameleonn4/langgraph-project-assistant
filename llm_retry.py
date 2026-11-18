@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -79,6 +80,7 @@ CONTEXT_OVERFLOW_MARKERS = (
     "context_length_exceeded",
     "maximum context length",
     "context window exceeded",
+    "context window exceeds limit",
     "prompt is too long",
     "too many tokens for model",
 )
@@ -123,29 +125,55 @@ def classify_model_error(exc: Exception) -> FailureClassification:
     return FailureClassification("unknown_error", False, status)
 
 
+def _exception_chain(exc: BaseException) -> list[dict[str, str]]:
+    result = []
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        result.append({"type": type(exc).__name__, "message": str(exc)})
+        exc = exc.__cause__ or exc.__context__
+    return result
+
+
 class RequestRetrier:
     """Retry individual model calls, keeping tool execution outside the retry."""
 
-    def __init__(self, policy: RetryPolicy = DEFAULT_RETRY_POLICY, sleep=asyncio.sleep):
+    def __init__(self, policy: RetryPolicy = DEFAULT_RETRY_POLICY, sleep=asyncio.sleep, clock=time.perf_counter):
         self.policy = policy
         self.sleep = sleep
+        self.clock = clock
         self.reset()
 
     def reset(self) -> None:
         self.request_count = 0
         self.retry_count = 0
         self.retry_events: list[dict[str, Any]] = []
+        self.attempt_events: list[dict[str, Any]] = []
+        self.failed_attempt_seconds = 0.0
+        self.backoff_seconds = 0.0
 
     async def invoke(self, runnable: Any, messages: Any, *, config: Any = None) -> Any:
         self.request_count += 1
         request_number = self.request_count
         for attempt in range(1, self.policy.max_retries + 2):
+            started = self.clock()
             try:
                 if config is None:
-                    return await runnable.ainvoke(messages)
-                return await runnable.ainvoke(messages, config=config)
+                    response = await runnable.ainvoke(messages)
+                else:
+                    response = await runnable.ainvoke(messages, config=config)
             except Exception as exc:
+                duration = self.clock() - started
+                self.failed_attempt_seconds += duration
                 classification = classify_model_error(exc)
+                self.attempt_events.append({
+                    "request_number": request_number, "attempt": attempt,
+                    "status": "failed", "duration_seconds": duration,
+                    "exception_type": type(exc).__name__,
+                    "exception_chain": _exception_chain(exc),
+                    "error_class": classification.error_class,
+                    "http_status": classification.http_status,
+                })
                 if not classification.retryable or attempt > self.policy.max_retries:
                     raise ModelRequestFailure(
                         classification,
@@ -162,6 +190,16 @@ class RequestRetrier:
                     "failed_attempt": attempt,
                     "wait_seconds": self.policy.delay_seconds,
                 })
+                wait_started = self.clock()
                 await self.sleep(self.policy.delay_seconds)
+                actual_wait = self.clock() - wait_started
+                self.backoff_seconds += actual_wait
+                self.retry_events[-1]["actual_wait_seconds"] = actual_wait
+            else:
+                self.attempt_events.append({
+                    "request_number": request_number, "attempt": attempt,
+                    "status": "succeeded", "duration_seconds": self.clock() - started,
+                })
+                return response
 
         raise AssertionError("Retry loop exited without returning or raising.")

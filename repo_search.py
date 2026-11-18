@@ -239,7 +239,7 @@ def _eligible_corpus(root: Path) -> Iterable[tuple[str, str]]:
         try:
             content = _read_workspace_text(root, relative, MAX_PROJECT_FILE_SIZE)
             size = len(content.encode("utf-8"))
-            if scanned_bytes + size > MAX_PROJECT_SCAN_BYTES:
+            if MAX_PROJECT_SCAN_BYTES is not None and scanned_bytes + size > MAX_PROJECT_SCAN_BYTES:
                 break
             scanned_bytes += size
         except (OSError, UnicodeError, ValueError):
@@ -251,7 +251,7 @@ class BaselineRepositorySearch:
     """Current workspace line-scoring retrieval with evidence identifiers."""
 
     def __init__(self, root: str | Path):
-        self.root = Path(root)
+        self.root = Path(root).resolve()
 
     def search(self, query: str, *, limit: int = MAX_RESULTS) -> list[EvidenceChunk]:
         terms = _workspace_terms(query)
@@ -261,7 +261,7 @@ class BaselineRepositorySearch:
                 folded = line.casefold()
                 score = sum(folded.count(term) for term in terms)
                 if score:
-                    excerpt = line.strip()[:800]
+                    excerpt = line.strip()
                     rendered = f"{path}:{line_number}: {excerpt}"
                     matches.append((score, path, rendered, line_number, excerpt))
         matches.sort(key=lambda item: (-item[0], item[1], item[2]))
@@ -278,7 +278,7 @@ class Fts5RepositorySearch:
     """In-memory syntax-aware chunk index ranked with FTS5's BM25 function."""
 
     def __init__(self, root: str | Path):
-        self.root = Path(root)
+        self.root = Path(root).resolve()
         try:
             self.connection = sqlite3.connect(":memory:", check_same_thread=False)
             self.connection.execute(

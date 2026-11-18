@@ -11,11 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langchain.mcp import MCPAdapter
 
-from llm_demo import build_graph, create_llm, project_path
+from llm_demo import _bounded_message_history, build_graph, create_llm, project_path
 from memory import LongTermMemoryStore
 from main import build_graph as build_minimal_graph
 from project_docs import ALLOWED_DOCS, build_project_docs_server
@@ -26,9 +26,14 @@ class FakeChatModel:
         self.responses = list(responses)
         self.calls: list[list[Any]] = []
         self.bound_tool_names: list[str] = []
+        self.bound_options: list[dict] = []
 
     def bind_tools(self, tools):
         self.bound_tool_names = [tool.name for tool in tools]
+        return self
+
+    def bind(self, **kwargs):
+        self.bound_options.append(kwargs)
         return self
 
     async def ainvoke(self, messages):
@@ -185,6 +190,42 @@ class ProjectDocsTests(unittest.TestCase):
 
 
 class LLMGraphTests(unittest.TestCase):
+    def test_history_window_never_splits_assistant_tool_result_pairs(self):
+        messages = [
+            HumanMessage("question"),
+            AIMessage(content="", tool_calls=[
+                {"name": "search_project_docs", "args": {"query": "first"}, "id": "old-1", "type": "tool_call"},
+                {"name": "read_project_doc", "args": {"doc_id": "README.md"}, "id": "old-2", "type": "tool_call"},
+            ]),
+            ToolMessage(content="first result", tool_call_id="old-1", name="search_project_docs"),
+            ToolMessage(content="second result", tool_call_id="old-2", name="read_project_doc"),
+            AIMessage(content="INSUFFICIENT"),
+            AIMessage(content="", tool_calls=[
+                {"name": "search_project_docs", "args": {"query": "latest"}, "id": "new-1", "type": "tool_call"},
+            ]),
+            ToolMessage(content="latest result", tool_call_id="new-1", name="search_project_docs"),
+            AIMessage(content="INSUFFICIENT"),
+        ]
+
+        history = _bounded_message_history(messages, 6)
+        seen_calls = set()
+        for message in history:
+            if isinstance(message, AIMessage):
+                seen_calls.update(call["id"] for call in message.tool_calls)
+            elif isinstance(message, ToolMessage):
+                self.assertIn(message.tool_call_id, seen_calls)
+        for index, message in enumerate(history):
+            if isinstance(message, AIMessage) and message.tool_calls:
+                following = []
+                for candidate in history[index + 1:]:
+                    if not isinstance(candidate, ToolMessage):
+                        break
+                    following.append(candidate.tool_call_id)
+                self.assertTrue({call["id"] for call in message.tool_calls} <= set(following))
+        self.assertTrue(any(isinstance(message, AIMessage) and message.tool_calls
+                            and message.tool_calls[0]["id"] == "new-1"
+                            for message in history))
+
     def test_missing_api_key_fails_before_building_chat_client(self):
         with patch("llm_demo.load_dotenv"), patch.dict("os.environ", {"OPENAI_API_KEY": ""}, clear=False):
             with self.assertRaisesRegex(ValueError, "缺少 API Key"):
@@ -276,12 +317,16 @@ class LLMGraphTests(unittest.TestCase):
 
         self.with_mcp_tools(run)
 
-    def test_insufficient_evidence_stops_after_two_tool_rounds(self):
+    def test_insufficient_evidence_stops_after_four_tool_rounds(self):
         async def run(tools):
             model = FakeChatModel([
                 tool_call("search_project_docs", {"query": "checkpoint"}, "search-1"),
                 "INSUFFICIENT",
                 tool_call("search_project_docs", {"query": "SQLite"}, "search-2"),
+                "INSUFFICIENT",
+                tool_call("search_project_docs", {"query": "thread_id"}, "search-3"),
+                "INSUFFICIENT",
+                tool_call("read_project_doc", {"doc_id": "README.md"}, "read-4"),
                 "INSUFFICIENT",
                 "现有项目资料不足以回答更具体的实现细节。",
             ])
@@ -290,10 +335,199 @@ class LLMGraphTests(unittest.TestCase):
                 "messages": [HumanMessage("未在资料中说明的细节是什么？")],
                 "steps": [],
             })
-            self.assertEqual(result["retrieval_round"], 2)
-            self.assertEqual(len(result["tool_results"]), 2)
+            self.assertEqual(result["retrieval_round"], 4)
+            self.assertEqual(len(result["tool_results"]), 4)
             self.assertEqual(result["answer"], "现有项目资料不足以回答更具体的实现细节。")
+            self.assertEqual(result["final_answer_attempts"], 1)
+            self.assertEqual([message.type for message in model.calls[-1]], ["system", "human"])
             self.assertEqual(model.responses, [])
+
+        self.with_mcp_tools(run)
+
+    def test_sufficient_evidence_at_third_round_stops_before_limit(self):
+        async def run(tools):
+            model = FakeChatModel([
+                tool_call("search_project_docs", {"query": "checkpoint"}, "search-1"), "INSUFFICIENT",
+                tool_call("search_project_docs", {"query": "SQLite"}, "search-2"), "INSUFFICIENT",
+                tool_call("read_project_doc", {"doc_id": "README.md"}, "read-3"), "SUFFICIENT",
+                "Checkpoints store graph state by thread_id.",
+                "must remain unused",
+            ])
+            result = await build_graph(model, tools=tools).ainvoke({
+                "messages": [HumanMessage("checkpoint 保存什么？")],
+            })
+            self.assertEqual(result["retrieval_round"], 3)
+            self.assertEqual(len(result["tool_results"]), 3)
+            self.assertEqual(result["evidence_assessment"], "sufficient")
+            self.assertEqual(result["final_answer_attempts"], 1)
+            self.assertEqual(result["answer"], "Checkpoints store graph state by thread_id.")
+            self.assertEqual(model.responses, ["must remain unused"])
+
+        self.with_mcp_tools(run)
+
+    def test_ten_rounds_complete_with_twenty_message_history_and_paired_tools(self):
+        async def run(tools):
+            responses = []
+            for number in range(10):
+                responses.extend([
+                    AIMessage(content="", tool_calls=[
+                        {"name": "search_project_docs", "args": {"query": "checkpoint"}, "id": f"search-{number}"},
+                        {"name": "read_project_doc", "args": {"doc_id": "README.md"}, "id": f"read-{number}"},
+                    ]),
+                    "INSUFFICIENT",
+                ])
+            model = FakeChatModel([*responses, "现有证据不足，无法确定。", "must remain unused"])
+            planning_windows = []
+
+            async def invoke(runnable, messages, *, node):
+                if node in {"analyze", "plan_followup"}:
+                    history = messages[1:-1] if node == "plan_followup" else messages[1:]
+                    self.assertLessEqual(len(history), 20)
+                    pending = set()
+                    for message in history:
+                        if isinstance(message, AIMessage):
+                            self.assertEqual(pending, set())
+                            pending = {call["id"] for call in message.tool_calls}
+                        elif isinstance(message, ToolMessage):
+                            self.assertIn(message.tool_call_id, pending)
+                            pending.remove(message.tool_call_id)
+                        else:
+                            self.assertEqual(pending, set())
+                    self.assertEqual(pending, set())
+                    planning_windows.append(len(history))
+                return await runnable.ainvoke(messages)
+
+            result = await build_graph(model, tools=tools, max_retrieval_rounds=10,
+                                       model_invoker=invoke).ainvoke({"messages": [HumanMessage("未记录的细节？")]})
+            self.assertEqual(result["retrieval_round"], 10)
+            self.assertEqual(len(result["tool_results"]), 20)
+            self.assertEqual(result["answer"], "现有证据不足，无法确定。")
+            self.assertEqual(result["final_answer_attempts"], 1)
+            self.assertEqual(len(planning_windows), 10)
+            self.assertGreater(max(planning_windows), 12)
+            self.assertEqual(model.responses, ["must remain unused"])
+
+        self.with_mcp_tools(run)
+
+    def test_configured_two_round_limit_is_independent_of_four_round_default(self):
+        async def run(tools):
+            for limit in (2, 4):
+                with self.subTest(limit=limit):
+                    responses = []
+                    for number in range(limit):
+                        responses.extend([
+                            tool_call("search_project_docs", {"query": "checkpoint"}, f"search-{number}"),
+                            "INSUFFICIENT",
+                        ])
+                    model = FakeChatModel([*responses, "现有证据不足，无法确定。", "must remain unused"])
+                    result = await build_graph(model, tools=tools, max_retrieval_rounds=limit).ainvoke({
+                        "messages": [HumanMessage("未记录的细节？")],
+                    })
+                    self.assertEqual(result["retrieval_round"], limit)
+                    self.assertEqual(result["final_answer_attempts"], 1)
+                    self.assertEqual(result["answer"], "现有证据不足，无法确定。")
+                    self.assertEqual(model.responses, ["must remain unused"])
+            for invalid in (0, -1, True, 2.5):
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    build_graph(FakeChatModel([]), tools=tools, max_retrieval_rounds=invalid)
+
+        self.with_mcp_tools(run)
+
+    def test_sufficient_evidence_final_answer_uses_clean_input_and_disables_tools(self):
+        async def run(tools):
+            model = FakeChatModel([
+                tool_call("search_project_docs", {"query": "checkpoint"}, "search-1"),
+                "SUFFICIENT", "Checkpoints store state.",
+            ])
+            result = await build_graph(model, tools=tools).ainvoke({
+                "messages": [HumanMessage("checkpoint 保存什么？")],
+            })
+            final_messages = model.calls[-1]
+            self.assertEqual([message.type for message in final_messages], ["system", "human"])
+            self.assertEqual(model.bound_options, [{"tool_choice": "none"}])
+            self.assertEqual(final_messages[-1].content.count('"tool_results"'), 1)
+            self.assertIn("禁止调用工具", final_messages[0].content)
+            self.assertEqual(result["final_answer_attempts"], 1)
+            self.assertEqual(result["final_answer_issues"], [])
+            self.assertEqual(result["retrieval_round"], 1)
+
+        self.with_mcp_tools(run)
+
+    def test_invalid_final_outputs_are_corrected_once_without_executing_tools(self):
+        bad_outputs = (
+            (AIMessage(content=""), "empty_text"),
+            (tool_call("search_project_docs", {"query": "DO_NOT_EXECUTE"}, "bad-final"), "tool_calls"),
+            (AIMessage(content="Unusable", tool_calls=[{
+                "name": "read_project_doc", "args": {"doc_id": "README.md"}, "id": "unexpected",
+            }]), "tool_calls"),
+            (AIMessage(content="]<]minimax[>[<tool_call>DO_NOT_EXECUTE</tool_call>"), "tool_protocol"),
+            (AIMessage(content="<invoke name=\"search_project_docs\">bad</invoke>"), "tool_protocol"),
+            (AIMessage(content="", invalid_tool_calls=[{
+                "name": "search_project_docs", "args": "{", "id": "broken", "error": "invalid JSON",
+            }]), "tool_calls"),
+        )
+
+        async def run(tools):
+            for bad_response, expected_issue in bad_outputs:
+                with self.subTest(issue=expected_issue, content=bad_response.content):
+                    nodes = []
+
+                    async def invoke(model, messages, *, node):
+                        nodes.append(node)
+                        return await model.ainvoke(messages)
+
+                    model = FakeChatModel([
+                        tool_call("search_project_docs", {"query": "checkpoint"}, "search-1"),
+                        "SUFFICIENT", bad_response, "Checkpoints store state.",
+                    ])
+                    result = await build_graph(model, tools=tools, model_invoker=invoke).ainvoke({
+                        "messages": [HumanMessage("checkpoint 保存什么？")],
+                    })
+                    self.assertEqual(result["answer"], "Checkpoints store state.")
+                    self.assertEqual(result["final_answer_attempts"], 2)
+                    self.assertEqual(result["final_answer_issues"], [expected_issue])
+                    self.assertEqual(len(result["tool_results"]), 1)
+                    self.assertEqual(nodes[-2:], ["final_answer", "final_answer_correction"])
+                    self.assertEqual(len(model.calls), 4)
+                    self.assertEqual([item.type for item in model.calls[-1]], ["system", "human"])
+                    self.assertNotIn("DO_NOT_EXECUTE", str([item.content for item in model.calls[-1]]))
+
+        self.with_mcp_tools(run)
+
+    def test_retrieval_limit_still_ends_with_answer_after_one_correction(self):
+        async def run(tools):
+            model = FakeChatModel([
+                tool_call("search_project_docs", {"query": "checkpoint"}, "search-1"), "INSUFFICIENT",
+                tool_call("search_project_docs", {"query": "SQLite"}, "search-2"), "INSUFFICIENT",
+                tool_call("search_project_docs", {"query": "thread_id"}, "search-3"), "INSUFFICIENT",
+                tool_call("read_project_doc", {"doc_id": "README.md"}, "read-4"), "INSUFFICIENT",
+                tool_call("search_project_docs", {"query": "DO_NOT_EXECUTE"}, "bad-final"),
+                "现有证据不足，无法确定该细节。",
+            ])
+            result = await build_graph(model, tools=tools).ainvoke({
+                "messages": [HumanMessage("未记录的实现细节是什么？")],
+            })
+            self.assertEqual(result["retrieval_round"], 4)
+            self.assertEqual(len(result["tool_results"]), 4)
+            self.assertEqual(result["final_answer_attempts"], 2)
+            self.assertIn("不足", result["answer"])
+            self.assertIn("不足", model.calls[-1][0].content)
+            self.assertEqual(model.responses, [])
+
+        self.with_mcp_tools(run)
+
+    def test_final_answer_correction_is_bounded_and_retains_failure_reasons(self):
+        async def run(tools):
+            model = FakeChatModel([
+                tool_call("search_project_docs", {"query": "checkpoint"}, "search-1"), "SUFFICIENT",
+                AIMessage(content=""), AIMessage(content="<tool_call>bad</tool_call>"), "must remain unused",
+            ])
+            with self.assertRaisesRegex(ValueError, "最终回答") as raised:
+                await build_graph(model, tools=tools).ainvoke({"messages": [HumanMessage("checkpoint？")]})
+            self.assertEqual(raised.exception.issues, ["empty_text", "tool_protocol"])
+            self.assertEqual(raised.exception.attempts, 2)
+            self.assertEqual(len(model.calls), 4)
+            self.assertEqual(model.responses, ["must remain unused"])
 
         self.with_mcp_tools(run)
 

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import tempfile
 import unittest
+from types import SimpleNamespace
+from contextlib import chdir
 from pathlib import Path
 from unittest.mock import patch
 
 from project_docs import build_project_docs_server
 from repo_search import (
     BaselineRepositorySearch,
+    EvidenceChunk,
     Fts5RepositorySearch,
     _PythonChunkBuilder,
     _ast_start,
@@ -18,6 +22,55 @@ from repo_search import (
 
 
 class RepositorySearchTests(unittest.TestCase):
+    def test_unbounded_evidence_keeps_large_file_and_long_search_line_intact(self):
+        async def scenario(root: Path, index):
+            events = []
+            server = build_project_docs_server(
+                root, dynamic=True, search_index=index, tool_observer=events.append,
+            )
+            search_result = await server.call_tool("search_project_docs", {"query": "needle"})
+            read_result = await server.call_tool("read_project_doc", {"doc_id": "large.txt"})
+            search_text = "\n".join(item.text for item in search_result.content if hasattr(item, "text"))
+            read_text = "\n".join(item.text for item in read_result.content if hasattr(item, "text"))
+            return search_text, read_text, events
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            content = "needle " + "x" * 300_000
+            (root / "large.txt").write_text(content, encoding="utf-8")
+            for searcher_type in (BaselineRepositorySearch, Fts5RepositorySearch):
+                index = searcher_type(root)
+                try:
+                    search_text, read_text, events = asyncio.run(scenario(root, index))
+                finally:
+                    index.close()
+
+                with self.subTest(strategy=searcher_type.__name__):
+                    self.assertGreater(len(search_text), 300_000)
+                    self.assertIn(content, search_text)
+                    self.assertEqual(read_text, content)
+                    self.assertFalse(any(e.get("character_truncated") or e.get("token_truncated")
+                                         or e.get("partial_block") for e in events))
+                    self.assertTrue(all(e.get("token_limit") is None for e in events))
+
+    def test_budget_observer_records_omitted_blocks_without_changing_tool_text(self):
+        async def scenario(root, index, events):
+            server = build_project_docs_server(root, dynamic=True, search_index=index,
+                                               evidence_budget_chars=130, tool_observer=events.append)
+            return await server.call_tool("search_project_docs", {"query": "needle"})
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            chunks = [EvidenceChunk("1" * 16, "a.py", 1, 1, "x", "short"),
+                      EvidenceChunk("2" * 16, "b.py", 1, 100, "y", "long " * 100)]
+            index = SimpleNamespace(root=root, search=lambda query: chunks)
+            events = []
+            result = asyncio.run(scenario(root, index, events))
+            self.assertIn("short", str(result))
+            self.assertNotIn("[TRUNCATED]", str(result))
+            self.assertEqual(events[0]["omitted_ids"], ["2" * 16])
+            self.assertEqual(events[0]["returned_ids"], ["1" * 16])
+
     def test_python_chunks_keep_symbol_names_and_source_lines(self):
         source = """import asyncio
 
@@ -302,26 +355,29 @@ DONE = 2
             finally:
                 search.close()
 
-    def test_search_index_is_exposed_through_the_existing_mcp_search_tool(self):
-        async def scenario(root: Path, index: Fts5RepositorySearch):
+    def test_relative_repository_roots_return_evidence_through_mcp(self):
+        async def scenario(root: Path, index):
             server = build_project_docs_server(root, dynamic=True, search_index=index)
             result = await server.call_tool("search_project_docs", {"query": "checkout commit"})
             return str(result)
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
+        with tempfile.TemporaryDirectory() as temp_dir, chdir(temp_dir):
+            root = Path("source")
+            root.mkdir()
             (root / "git.py").write_text(
                 "def checkout_commit(revision):\n    return revision\n", encoding="utf-8"
             )
-            index = Fts5RepositorySearch(root)
-            try:
-                text = __import__("asyncio").run(scenario(root, index))
-            finally:
-                index.close()
+            for searcher_type in (BaselineRepositorySearch, Fts5RepositorySearch):
+                with self.subTest(strategy=searcher_type.__name__):
+                    index = searcher_type(root)
+                    try:
+                        text = __import__("asyncio").run(scenario(root, index))
+                    finally:
+                        index.close()
 
-            self.assertIn("EVIDENCE id=", text)
-            self.assertIn("git.py", text)
-            self.assertIn("checkout_commit", text)
+                    self.assertIn("EVIDENCE id=", text)
+                    self.assertIn("git.py", text)
+                    self.assertIn("checkout_commit", text)
 
     def test_evidence_budget_is_applied_independently_to_each_tool_call(self):
         async def scenario(root: Path, index: Fts5RepositorySearch):

@@ -14,21 +14,24 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable
 
+import httpx
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.callbacks import BaseCallbackHandler
 from langgraph.checkpoint.memory import MemorySaver
 from langchain.mcp import MCPAdapter
 
-from llm_demo import _message_text, build_graph, create_llm
+from llm_demo import DEFAULT_MAX_HISTORY_MESSAGES, MAX_RETRIEVAL_ROUNDS, FinalAnswerError, _has_tool_protocol, _message_text, build_graph, create_llm
 from llm_retry import DEFAULT_RETRY_POLICY, ModelRequestFailure, RequestRetrier, classify_model_error
 from project_docs import build_project_docs_server
 from repo_search import BaselineRepositorySearch, Fts5RepositorySearch
+from request_budget import DEFAULT_OUTPUT_TOKENS, RequestBudget
 from swe_qa_io import load_jsonl as _load_jsonl
+from swe_qa_trace import EvaluationTrace, log_http_request, log_http_response
 
 SCORE_FIELDS = ("correctness", "completeness", "relevance", "clarity", "reasoning")
 CITATION_PATTERN = re.compile(r"\[EVIDENCE:([0-9a-f]{16})\]", re.IGNORECASE)
-MAX_EVIDENCE_TOKENS_PER_TOOL_CALL = 4_000
-TRUNCATION_MARKERS = ("[TRUNCATED]", "本轮证据预算不足以包含证据 ID。")
+MAX_EVIDENCE_TOKENS_PER_TOOL_CALL = 8_000
+TRUNCATION_MARKERS = ("[TRUNCATED]", "[资料已截断]", "本轮证据预算不足以包含证据 ID。")
 
 
 class ModelUsageRecorder(BaseCallbackHandler):
@@ -62,10 +65,15 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any],
+                       evidence_tokens: int | None = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
+                       max_retrieval_rounds: int = MAX_RETRIEVAL_ROUNDS,
+                       max_history_messages: int = DEFAULT_MAX_HISTORY_MESSAGES,
+                       request_context_tokens: int | None = None,
+                       reserved_output_tokens: int = DEFAULT_OUTPUT_TOKENS) -> dict[str, Any]:
     modules = (
         "llm_demo.py", "project_docs.py", "repo_search.py", "swe_qa_runner.py",
-        "swe_qa_io.py", "llm_retry.py",
+        "swe_qa_io.py", "llm_retry.py", "swe_qa_trace.py", "request_budget.py",
     )
     return {
         "model": str(getattr(llm, "model_name", "fake-model")),
@@ -74,7 +82,19 @@ def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any])
         "questions_sha256": _sha256_file(questions_path),
         "dataset_revision": manifest.get("dataset_revision"),
         "repositories": manifest["repositories"],
-        "evidence_tokens_per_call": MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
+        "evidence_tokens_per_call": evidence_tokens,
+        "evidence_characters_per_call": None,
+        "document_character_limit": None,
+        "search_snippet_character_limit": None,
+        "indexed_file_size_limit_bytes": None,
+        "indexed_corpus_scan_limit_bytes": None,
+        "max_retrieval_rounds": max_retrieval_rounds,
+        "max_history_messages": max_history_messages,
+        "request_budget": RequestBudget(request_context_tokens, lambda _: 0,
+                                         output_tokens=reserved_output_tokens).as_dict()
+                          if request_context_tokens is not None else None,
+        "primary_latency_metric": "net_latency_seconds",
+        "trace_schema": 1,
         "model_retry_policy": DEFAULT_RETRY_POLICY.as_dict(),
         "code_sha256": {name: _sha256_file(Path(__file__).with_name(name)) for name in modules},
     }
@@ -311,6 +331,8 @@ def _case_result(case: dict[str, Any], strategy: str, state: dict[str, Any], ela
         "answer": answer,
         "tool_results": tool_results,
         "steps": state.get("steps", []),
+        "final_answer_attempts": state.get("final_answer_attempts", 0),
+        "final_answer_issues": state.get("final_answer_issues", []),
         "retrieval_rounds": state.get("retrieval_round", 0),
         "tool_call_count": sum(len(message.tool_calls) for message in messages if isinstance(message, AIMessage)),
         "evidence_ids": evidence_ids,
@@ -336,12 +358,12 @@ def _repository_root(data_dir: Path, manifest: dict[str, Any], repo: str) -> Pat
     return root
 
 
-async def _saved_tool_results(graph: Any, config: dict[str, Any]) -> list[dict[str, Any]]:
+async def _saved_case_state(graph: Any, config: dict[str, Any]) -> dict[str, Any]:
     try:
         snapshot = await graph.aget_state(config)
-        return snapshot.values.get("tool_results", [])
+        return snapshot.values
     except Exception:
-        return []
+        return {}
 
 
 def _generation_failure_result(
@@ -351,7 +373,13 @@ def _generation_failure_result(
     tool_results: list[dict[str, Any]],
     latency_seconds: float,
 ) -> dict[str, Any]:
-    if isinstance(exc, ModelRequestFailure):
+    if isinstance(exc, FinalAnswerError):
+        status = "permanent_failed"
+        error_class = "invalid_final_answer"
+        http_status = None
+        failed_request_number = None
+        failed_request_attempts = None
+    elif isinstance(exc, ModelRequestFailure):
         status = exc.status
         error_class = exc.error_class
         http_status = exc.http_status
@@ -381,6 +409,8 @@ def _generation_failure_result(
         "http_status": http_status,
         "failed_request_number": failed_request_number,
         "failed_request_attempts": failed_request_attempts,
+        "final_answer_attempts": exc.attempts if isinstance(exc, FinalAnswerError) else 0,
+        "final_answer_issues": exc.issues if isinstance(exc, FinalAnswerError) else [],
     }
 
 
@@ -390,6 +420,7 @@ async def _run_case(
     strategy: str,
     retryer: RequestRetrier,
     recorder: ModelUsageRecorder,
+    trace: EvaluationTrace | None = None,
 ) -> dict[str, Any]:
     thread_id = f"{strategy}-{case['case_id']}"
     config = {"configurable": {"thread_id": thread_id}, "callbacks": [recorder]}
@@ -402,14 +433,35 @@ async def _run_case(
         result = _case_result(case, strategy, state, time.perf_counter() - started)
         result["status"] = "succeeded"
     except Exception as exc:
-        tool_results = await _saved_tool_results(graph, config)
+        state = await _saved_case_state(graph, config)
         result = _generation_failure_result(
-            case, strategy, exc, tool_results, time.perf_counter() - started
+            case, strategy, exc, state.get("tool_results", []), time.perf_counter() - started
         )
+        result["steps"] = state.get("steps", [])
+        result["retrieval_rounds"] = state.get("retrieval_round", 0)
+    result["wall_latency_seconds"] = result["latency_seconds"]
+    result["failed_attempt_seconds"] = round(retryer.failed_attempt_seconds, 6)
+    result["backoff_seconds"] = round(retryer.backoff_seconds, 6)
+    result["net_latency_seconds"] = round(max(
+        0.0, result["wall_latency_seconds"] - retryer.failed_attempt_seconds - retryer.backoff_seconds
+    ), 6)
+    result["model_attempts"] = list(retryer.attempt_events)
     result["usage"] = recorder.usage()
     result["model_request_count"] = retryer.request_count
     result["model_retry_count"] = retryer.retry_count
     result["retry_events"] = list(retryer.retry_events)
+    if trace is not None:
+        result["model_diagnostics"] = list(trace.diagnostics)
+        result["output_anomalies"] = [item for item in trace.diagnostics if item["observed_cause"] != "none"]
+        result["trace_file"] = str(trace.path)
+        result["tool_budget_events"] = list(trace.tool_events)
+        result["request_budget_events"] = list(trace.request_budget_events)
+        result["request_budget_truncated"] = any(e["truncated"] for e in trace.request_budget_events)
+        result["search_budget_omitted_chunks"] = sum(len(item.get("omitted_ids", [])) for item in trace.tool_events)
+        trace.write("case_end", status=result["status"], error=result.get("error"),
+                    steps=result["steps"], retrieval_rounds=result["retrieval_rounds"],
+                    messages=[message.model_dump(mode="json") for message in state.get("messages", [])],
+                    tool_results=result["tool_results"], output_anomalies=result["output_anomalies"])
     return result
 
 
@@ -423,6 +475,11 @@ async def _run_group(
     completed: set[str],
     case_attempts: dict[str, int],
     generation_config_sha256: str,
+    evidence_tokens: int | None = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
+    max_retrieval_rounds: int = MAX_RETRIEVAL_ROUNDS,
+    max_history_messages: int = DEFAULT_MAX_HISTORY_MESSAGES,
+    request_context_tokens: int | None = None,
+    reserved_output_tokens: int = DEFAULT_OUTPUT_TOKENS,
 ) -> None:
     remaining = [case for case in cases if case["case_id"] not in completed]
     if not remaining:
@@ -431,12 +488,14 @@ async def _run_group(
     index_started = time.perf_counter()
     searcher = searcher_type(repo_root)
     index_build_seconds = round(time.perf_counter() - index_started, 4)
+    trace = EvaluationTrace()
     server = build_project_docs_server(
         repo_root,
         dynamic=True,
         search_index=searcher,
-        evidence_budget_tokens=MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
+        evidence_budget_tokens=evidence_tokens,
         token_counter=llm.get_num_tokens,
+        tool_observer=trace.observe_tool,
     )
     try:
         async with MCPAdapter(server) as adapter:
@@ -449,18 +508,30 @@ async def _run_group(
                 checkpointer=checkpointer,
                 memory_store=None,
                 require_citations=True,
-                model_invoker=retryer.invoke,
+                model_invoker=trace.invoke,
+                max_retrieval_rounds=max_retrieval_rounds,
+                max_history_messages=max_history_messages,
+                request_budget=RequestBudget(request_context_tokens, llm.get_num_tokens,
+                    output_tokens=reserved_output_tokens, observer=trace.observe_request_budget)
+                    if request_context_tokens is not None else None,
             )
             for case in remaining:
                 retryer.reset()
                 case_attempt = case_attempts.get(case["case_id"], 0) + 1
                 recorder = ModelUsageRecorder()
-                result = await _run_case(graph, case, strategy, retryer, recorder)
+                trace.start_case(
+                    output_path.parent / "traces" / strategy / f"{case['case_id']}.attempt-{case_attempt}.jsonl",
+                    retryer, strategy=strategy, case_id=case["case_id"], case_attempt=case_attempt,
+                )
+                result = await _run_case(graph, case, strategy, retryer, recorder, trace)
                 result["case_attempt"] = case_attempt
                 result["index_build_seconds"] = index_build_seconds
                 result["generation_config_sha256"] = generation_config_sha256
                 result["amortized_latency_seconds"] = round(
                     result["latency_seconds"] + index_build_seconds / len(cases), 4
+                )
+                result["amortized_net_latency_seconds"] = round(
+                    result["net_latency_seconds"] + index_build_seconds / len(cases), 6
                 )
                 _append_jsonl(output_path, result)
                 print(
@@ -482,39 +553,62 @@ async def run_experiment(
     manifest_path: Path,
     output_path: Path,
     model_name: str | None = None,
+    evidence_tokens: int | None = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
+    max_retrieval_rounds: int = MAX_RETRIEVAL_ROUNDS,
+    max_history_messages: int = DEFAULT_MAX_HISTORY_MESSAGES,
+    request_context_tokens: int | None = None,
+    reserved_output_tokens: int = DEFAULT_OUTPUT_TOKENS,
 ) -> None:
     if strategy not in {"baseline", "fts5_bm25", "both"}:
         raise ValueError("strategy must be baseline, fts5_bm25, or both.")
+    if evidence_tokens is not None and (type(evidence_tokens) is not int or evidence_tokens < 1):
+        raise ValueError("evidence_tokens must be None or a positive integer.")
+    if type(max_retrieval_rounds) is not int or max_retrieval_rounds < 1:
+        raise ValueError("max_retrieval_rounds must be a positive integer.")
+    if type(max_history_messages) is not int or max_history_messages < 1:
+        raise ValueError("max_history_messages must be a positive integer.")
+    if request_context_tokens is not None:
+        RequestBudget(request_context_tokens, lambda _: 0, output_tokens=reserved_output_tokens)
     cases = _load_jsonl(questions_path)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     data_dir = manifest_path.parent
     output_dir = output_path
     output_dir.mkdir(parents=True, exist_ok=True)
-    llm = create_llm(model_override=model_name, temperature=0)
-    generation_config = _generation_config(llm, questions_path, manifest)
-    _freeze_run_config(output_dir / "generation.config.json", generation_config)
-    generation_config_sha256 = hashlib.sha256(
-        json.dumps(generation_config, sort_keys=True).encode("utf-8")
-    ).hexdigest()
-    strategies = ("baseline", "fts5_bm25") if strategy == "both" else (strategy,)
-    for current in strategies:
-        current_output = output_dir / f"{current}.jsonl"
-        completed = _completed_case_ids(current_output)
-        latest_rows = _latest_case_rows(_load_jsonl(current_output)) if current_output.exists() else []
-        case_attempts = _case_attempt_counts(latest_rows)
-        groups = _case_groups(cases)
-        for repo in sorted(groups):
-            repo_root = _repository_root(data_dir, manifest, repo)
-            await _run_group(
-                groups[repo],
-                strategy=current,
-                repo_root=repo_root,
-                output_path=current_output,
-                llm=llm,
-                completed=completed,
-                case_attempts=case_attempts,
-                generation_config_sha256=generation_config_sha256,
-            )
+    async with httpx.AsyncClient(timeout=60, event_hooks={
+        "request": [log_http_request], "response": [log_http_response],
+    }) as http_client:
+        llm = create_llm(model_override=model_name, temperature=0, http_async_client=http_client)
+        generation_config = _generation_config(llm, questions_path, manifest, evidence_tokens,
+                                              max_retrieval_rounds, max_history_messages,
+                                              request_context_tokens, reserved_output_tokens)
+        _freeze_run_config(output_dir / "generation.config.json", generation_config)
+        generation_config_sha256 = hashlib.sha256(
+            json.dumps(generation_config, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        strategies = ("baseline", "fts5_bm25") if strategy == "both" else (strategy,)
+        for current in strategies:
+            current_output = output_dir / f"{current}.jsonl"
+            completed = _completed_case_ids(current_output)
+            latest_rows = _latest_case_rows(_load_jsonl(current_output)) if current_output.exists() else []
+            case_attempts = _case_attempt_counts(latest_rows)
+            groups = _case_groups(cases)
+            for repo in sorted(groups):
+                repo_root = _repository_root(data_dir, manifest, repo)
+                await _run_group(
+                    groups[repo],
+                    strategy=current,
+                    repo_root=repo_root,
+                    output_path=current_output,
+                    llm=llm,
+                    completed=completed,
+                    case_attempts=case_attempts,
+                    generation_config_sha256=generation_config_sha256,
+                    evidence_tokens=evidence_tokens,
+                    max_retrieval_rounds=max_retrieval_rounds,
+                    max_history_messages=max_history_messages,
+                    request_context_tokens=request_context_tokens,
+                    reserved_output_tokens=reserved_output_tokens,
+                )
 
 
 def _judge_model(model_name: str | None = None):
@@ -647,6 +741,8 @@ def summarize_judgments(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
         field: round(statistics.mean(row["scores"][field] for row in valid), 4)
         for field in SCORE_FIELDS
     }
+    net_times = [row["net_latency_seconds"] for row in rows if "net_latency_seconds" in row]
+    amortized_net_times = [row["amortized_net_latency_seconds"] for row in rows if "amortized_net_latency_seconds" in row]
     return {
         "total_cases": len(rows),
         "scored_cases": len(valid),
@@ -673,7 +769,21 @@ def summarize_judgments(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
         "dimension_means": means,
         "mean_input_tokens": _mean_if_available(valid, "input_tokens"),
         "mean_output_tokens": _mean_if_available(valid, "output_tokens"),
-        "mean_latency_seconds": round(statistics.mean(row["latency_seconds"] for row in valid), 4),
+        "primary_latency_metric": "net_latency_seconds",
+        "net_timed_cases": len(net_times),
+        "mean_latency_seconds": round(statistics.mean(net_times), 4) if net_times else None,
+        "mean_net_latency_seconds": round(statistics.mean(net_times), 4) if net_times else None,
+        "mean_amortized_net_latency_seconds": round(statistics.mean(amortized_net_times), 4) if amortized_net_times else None,
+        "mean_wall_latency_seconds": round(statistics.mean(row["latency_seconds"] for row in rows if "latency_seconds" in row), 4),
+        "empty_final_text_cases": sum(bool(row.get("error")) and any(
+            item["observed_cause"].startswith(("empty_text_", "raw_content_not_extracted"))
+            for item in row.get("output_anomalies", [])
+        ) for row in rows),
+        "raw_tool_protocol_cases": sum(_has_tool_protocol(row.get("answer") or "") for row in rows),
+        "final_response_anomaly_cases": sum(bool(row.get("output_anomalies")) for row in rows),
+        "corrected_final_answer_cases": sum(
+            bool(row.get("final_answer_issues")) and not row.get("error") for row in rows
+        ),
         "valid_citation_id_rate": round(
             statistics.mean(bool(row.get("citations", {}).get("all_valid")) for row in valid), 4
         ),
@@ -694,6 +804,14 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--manifest", type=Path, default=Path("benchmark_data/swe_qa_pro/selection_manifest.json"))
     run.add_argument("--output-dir", type=Path, default=Path("benchmark_data/swe_qa_pro/runs"))
     run.add_argument("--model", default=None, help="Override OPENAI_MODEL for generation")
+    run.add_argument("--evidence-tokens", type=int, default=MAX_EVIDENCE_TOKENS_PER_TOOL_CALL)
+    run.add_argument("--unbounded-evidence", action="store_true",
+                     help="Disable local character/token limits on retrieved file evidence")
+    run.add_argument("--max-retrieval-rounds", type=int, default=MAX_RETRIEVAL_ROUNDS)
+    run.add_argument("--max-history-messages", type=int, default=DEFAULT_MAX_HISTORY_MESSAGES)
+    run.add_argument("--request-context-tokens", type=int, default=None,
+                     help="Budget for the complete request, including reserved output")
+    run.add_argument("--reserved-output-tokens", type=int, default=DEFAULT_OUTPUT_TOKENS)
 
     judge = subparsers.add_parser("judge", help="Score one run with the pinned official rubric")
     judge.add_argument("--input", type=Path, required=True)
@@ -721,6 +839,11 @@ def _run_command(args: argparse.Namespace) -> int:
         manifest_path=args.manifest,
         output_path=args.output_dir,
         model_name=args.model,
+        evidence_tokens=None if args.unbounded_evidence else args.evidence_tokens,
+        max_retrieval_rounds=args.max_retrieval_rounds,
+        max_history_messages=args.max_history_messages,
+        request_context_tokens=args.request_context_tokens,
+        reserved_output_tokens=args.reserved_output_tokens,
     ))
     return 0
 

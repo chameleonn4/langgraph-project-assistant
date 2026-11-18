@@ -13,13 +13,15 @@ from langgraph.checkpoint.memory import MemorySaver
 from langchain.mcp import MCPAdapter
 from llm_retry import RequestRetrier
 
-from llm_demo import build_graph
+from llm_demo import FinalAnswerError, build_graph
 from project_docs import build_project_docs_server
 from repo_search import BaselineRepositorySearch, Fts5RepositorySearch
 from swe_qa_io import load_jsonl
 from swe_qa_runner import (
     ModelUsageRecorder,
     _freeze_run_config,
+    _generation_config,
+    _generation_failure_result,
     _completed_case_ids,
     _completed_judgments,
     _repository_root,
@@ -54,6 +56,9 @@ class FakeChatModel:
         ]
 
     def bind_tools(self, _tools):
+        return self
+
+    def bind(self, **kwargs):
         return self
 
     def get_num_tokens(self, text):
@@ -137,6 +142,31 @@ class FakeRateLimitedJudgeModel:
 
 
 class EvaluationMetricTests(unittest.TestCase):
+    def test_exhausted_final_answer_is_recorded_as_a_specific_output_failure(self):
+        case = {"case_id": "invalid-final", "repo": "owner/repo", "commit_id": "a" * 40,
+                "question": "question", "answer": "reference"}
+        row = _generation_failure_result(case, "baseline", FinalAnswerError(["tool_calls", "empty_text"]), [], 2)
+        self.assertEqual(row["status"], "permanent_failed")
+        self.assertEqual(row["error_class"], "invalid_final_answer")
+        self.assertEqual(row["final_answer_issues"], ["tool_calls", "empty_text"])
+        self.assertEqual(row["final_answer_attempts"], 2)
+        self.assertIsNone(row["http_status"])
+
+    def test_corrected_output_is_counted_separately_from_final_failure(self):
+        scores = score_judgment(dict.fromkeys(
+            ("correctness", "completeness", "relevance", "clarity", "reasoning"), 8,
+        ))
+        report = summarize_judgments([{
+            "case_id": "corrected", "scores": scores, "answer": "A valid final answer.",
+            "final_answer_issues": ["empty_text"], "final_answer_attempts": 2,
+            "latency_seconds": 5, "net_latency_seconds": 5,
+            "output_anomalies": [{"observed_cause": "empty_text_with_structured_tool_calls"}],
+        }])
+        self.assertEqual(report["corrected_final_answer_cases"], 1)
+        self.assertEqual(report["final_response_anomaly_cases"], 1)
+        self.assertEqual(report["empty_final_text_cases"], 0)
+        self.assertEqual(report["raw_tool_protocol_cases"], 0)
+
     def test_usage_callback_counts_calls_absent_from_checkpoint_messages(self):
         recorder = ModelUsageRecorder()
         for name, input_tokens in (("analyze", 10), ("assess", 20), ("final", 30)):
@@ -156,6 +186,65 @@ class EvaluationMetricTests(unittest.TestCase):
             _freeze_run_config(path, {"model": "first", "questions_sha256": "aaa"})
             with self.assertRaisesRegex(ValueError, "configuration changed"):
                 _freeze_run_config(path, {"model": "second", "questions_sha256": "aaa"})
+
+    def test_generation_config_records_retrieval_limit_and_rejects_changed_limit(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            questions = Path(temp_dir) / "questions.jsonl"
+            questions.write_text("{}\n", encoding="utf-8")
+            manifest = {"repositories": []}
+            config = _generation_config(object(), questions, manifest)
+            self.assertEqual(config["max_retrieval_rounds"], 4)
+            self.assertEqual(config["max_history_messages"], 20)
+            self.assertEqual(config["evidence_tokens_per_call"], 8000)
+            self.assertIsNone(config["evidence_characters_per_call"])
+            self.assertIsNone(config["document_character_limit"])
+            self.assertIsNone(config["search_snippet_character_limit"])
+            path = Path(temp_dir) / "run.config.json"
+            _freeze_run_config(path, config)
+            changed = _generation_config(object(), questions, manifest, evidence_tokens=None,
+                                         max_retrieval_rounds=10)
+            with self.assertRaisesRegex(ValueError, "configuration changed"):
+                _freeze_run_config(path, changed)
+
+    def test_generation_config_freezes_unbounded_character_and_token_evidence(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            questions = Path(temp_dir) / "questions.jsonl"
+            questions.write_text("{}\n", encoding="utf-8")
+            config = _generation_config(object(), questions, {"repositories": []},
+                                        evidence_tokens=None, max_retrieval_rounds=10)
+            self.assertIsNone(config["evidence_tokens_per_call"])
+            self.assertIsNone(config["evidence_characters_per_call"])
+            self.assertIsNone(config["document_character_limit"])
+            self.assertIsNone(config["search_snippet_character_limit"])
+            self.assertIsNone(config["indexed_file_size_limit_bytes"])
+            self.assertIsNone(config["indexed_corpus_scan_limit_bytes"])
+            self.assertEqual(config["max_retrieval_rounds"], 10)
+            self.assertEqual(config["max_history_messages"], 20)
+
+    def test_generation_config_and_cli_freeze_complete_request_budget(self):
+        from swe_qa_runner import _parser
+        args = _parser().parse_args(["run", "--strategy", "both", "--unbounded-evidence",
+                                    "--request-context-tokens", "131072",
+                                    "--max-retrieval-rounds", "10", "--max-history-messages", "20"])
+        self.assertEqual(args.request_context_tokens, 131072)
+        self.assertEqual(args.reserved_output_tokens, 8192)
+        self.assertTrue(args.unbounded_evidence)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            questions = Path(temp_dir) / "questions.jsonl"
+            questions.write_text("{}\n", encoding="utf-8")
+            config = _generation_config(object(), questions, {"repositories": []},
+                evidence_tokens=None, request_context_tokens=args.request_context_tokens,
+                reserved_output_tokens=args.reserved_output_tokens)
+            self.assertEqual(config["request_budget"]["context_tokens"], 131072)
+            self.assertEqual(config["request_budget"]["reserved_output_tokens"], 8192)
+            self.assertIsNone(config["request_budget"]["character_limit"])
+            self.assertIn("request_budget.py", config["code_sha256"])
+            frozen = Path(temp_dir) / "config.json"
+            _freeze_run_config(frozen, config)
+            changed = _generation_config(object(), questions, {"repositories": []},
+                evidence_tokens=None, request_context_tokens=100000)
+            with self.assertRaisesRegex(ValueError, "configuration changed"):
+                _freeze_run_config(frozen, changed)
 
     def test_resume_skips_success_and_permanent_errors_but_retries_exhausted_cases(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -316,6 +405,31 @@ class EvaluationMetricTests(unittest.TestCase):
             self.assertEqual(results[0]["model_retry_count"], 1)
             self.assertEqual(results[0]["retry_events"][0]["wait_seconds"], 10)
             self.assertEqual(results[0]["model_request_count"], 3)
+            self.assertAlmostEqual(
+                results[0]["net_latency_seconds"] + results[0]["failed_attempt_seconds"] + results[0]["backoff_seconds"],
+                results[0]["wall_latency_seconds"], places=4,
+            )
+            self.assertEqual([item["node"] for item in results[0]["model_diagnostics"]],
+                             ["analyze", "assess_evidence", "final_answer"])
+            self.assertEqual(results[0]["tool_budget_events"][0]["query"], "checkout")
+            self.assertEqual(results[0]["tool_budget_events"][0]["token_limit"], 8000)
+            self.assertTrue(Path(results[0]["trace_file"]).is_file())
+
+    def test_summary_uses_net_time_for_all_attempted_cases_and_preserves_wall_time(self):
+        scores = score_judgment(dict.fromkeys(
+            ("correctness", "completeness", "relevance", "clarity", "reasoning"), 8,
+        ))
+        report = summarize_judgments([
+            {"case_id": "ok", "scores": scores, "latency_seconds": 72,
+             "net_latency_seconds": 2, "amortized_net_latency_seconds": 3},
+            {"case_id": "failed", "error": "empty answer", "latency_seconds": 4,
+             "net_latency_seconds": 4, "amortized_net_latency_seconds": 5},
+        ])
+        self.assertEqual(report["mean_net_latency_seconds"], 3)
+        self.assertEqual(report["mean_latency_seconds"], 3)
+        self.assertEqual(report["mean_amortized_net_latency_seconds"], 4)
+        self.assertEqual(report["mean_wall_latency_seconds"], 38)
+        self.assertEqual(report["net_timed_cases"], 2)
 
     def test_retry_exhaustion_is_recorded_and_resumed_on_next_run(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -528,8 +642,18 @@ class EvaluationMetricTests(unittest.TestCase):
         with patch("swe_qa_runner.run_experiment", new_callable=AsyncMock) as run, patch(
             "swe_qa_runner.asyncio.run", side_effect=run_coroutine
         ):
-            self.assertEqual(main(["run", "--strategy", "baseline"]), 0)
+            self.assertEqual(main(["run", "--strategy", "baseline", "--evidence-tokens", "4000",
+                                   "--max-retrieval-rounds", "2"]), 0)
             run.assert_awaited_once()
+            self.assertEqual(run.await_args.kwargs["evidence_tokens"], 4000)
+            self.assertEqual(run.await_args.kwargs["max_retrieval_rounds"], 2)
+            run.reset_mock()
+            self.assertEqual(main(["run", "--strategy", "both", "--unbounded-evidence",
+                                   "--max-retrieval-rounds", "10", "--max-history-messages", "20"]), 0)
+            run.assert_awaited_once()
+            self.assertIsNone(run.await_args.kwargs["evidence_tokens"])
+            self.assertEqual(run.await_args.kwargs["max_retrieval_rounds"], 10)
+            self.assertEqual(run.await_args.kwargs["max_history_messages"], 20)
 
         with patch("swe_qa_runner.judge_run", new_callable=AsyncMock) as judge, patch(
             "swe_qa_runner.asyncio.run", side_effect=run_coroutine
