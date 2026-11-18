@@ -22,11 +22,11 @@ ALLOWED_DOCS = (
 )
 MAX_QUERY_LENGTH = 200
 MAX_RESULTS = 5
-MAX_SNIPPET_LENGTH = 800
-MAX_DOCUMENT_LENGTH = 20_000
+MAX_SNIPPET_LENGTH: int | None = None
+MAX_DOCUMENT_LENGTH: int | None = None
 MAX_PROJECT_FILES = 1500
-MAX_PROJECT_FILE_SIZE = 256_000
-MAX_PROJECT_SCAN_BYTES = 30_000_000
+MAX_PROJECT_FILE_SIZE: int | None = None
+MAX_PROJECT_SCAN_BYTES: int | None = None
 WORKSPACE_SUFFIXES = frozenset(
     {
         ".adoc", ".bat", ".c", ".cfg", ".cmd", ".conf", ".cpp", ".cs", ".css",
@@ -107,7 +107,7 @@ def _search(root: Path, query: str) -> str:
             folded = line.casefold()
             score = sum(folded.count(term) for term in terms)
             if score:
-                excerpt = line.strip()[:MAX_SNIPPET_LENGTH]
+                excerpt = line.strip() if MAX_SNIPPET_LENGTH is None else line.strip()[:MAX_SNIPPET_LENGTH]
                 matches.append((score, doc_id, f"{doc_id}:{line_number}: {excerpt}"))
     matches.sort(key=lambda item: (-item[0], item[1], item[2]))
     if not matches:
@@ -117,7 +117,7 @@ def _search(root: Path, query: str) -> str:
 
 def _read(root: Path, doc_id: str) -> str:
     content = _safe_doc_path(root, doc_id).read_text(encoding="utf-8")
-    if len(content) > MAX_DOCUMENT_LENGTH:
+    if MAX_DOCUMENT_LENGTH is not None and len(content) > MAX_DOCUMENT_LENGTH:
         return content[:MAX_DOCUMENT_LENGTH] + "\n[资料已截断]"
     return content
 
@@ -178,7 +178,7 @@ def _safe_workspace_doc_path(root: Path, doc_id: str) -> Path:
         raise ValueError("指定的项目资料不存在或不可读取。") from None
     if not candidate.is_relative_to(base) or not candidate.is_file():
         raise ValueError("指定的项目资料不存在或不可读取。")
-    if candidate.stat().st_size > MAX_PROJECT_FILE_SIZE:
+    if MAX_PROJECT_FILE_SIZE is not None and candidate.stat().st_size > MAX_PROJECT_FILE_SIZE:
         raise ValueError("该文件超过项目资料读取大小上限。")
     return candidate
 
@@ -241,7 +241,7 @@ def _search_workspace(root: Path, query: str) -> str:
         try:
             content = _read_workspace_text(root, doc_id, MAX_PROJECT_FILE_SIZE)
             size = len(content.encode("utf-8"))
-            if scanned_bytes + size > MAX_PROJECT_SCAN_BYTES:
+            if MAX_PROJECT_SCAN_BYTES is not None and scanned_bytes + size > MAX_PROJECT_SCAN_BYTES:
                 break
             scanned_bytes += size
             lines = content.splitlines()
@@ -251,7 +251,7 @@ def _search_workspace(root: Path, query: str) -> str:
             folded = line.casefold()
             score = sum(folded.count(term) for term in terms)
             if score:
-                excerpt = line.strip()[:MAX_SNIPPET_LENGTH]
+                excerpt = line.strip() if MAX_SNIPPET_LENGTH is None else line.strip()[:MAX_SNIPPET_LENGTH]
                 matches.append((score, doc_id, f"{doc_id}:{line_number}: {excerpt}"))
     matches.sort(key=lambda item: (-item[0], item[1], item[2]))
     if not matches:
@@ -261,12 +261,12 @@ def _search_workspace(root: Path, query: str) -> str:
 
 def _read_workspace(root: Path, doc_id: str) -> str:
     content = _read_workspace_text(root, doc_id, MAX_DOCUMENT_LENGTH)
-    if len(content) > MAX_DOCUMENT_LENGTH:
+    if MAX_DOCUMENT_LENGTH is not None and len(content) > MAX_DOCUMENT_LENGTH:
         return content[:MAX_DOCUMENT_LENGTH] + "\n[资料已截断]"
     return content
 
 
-def _read_workspace_text(root: Path, doc_id: str, limit: int) -> str:
+def _read_workspace_text(root: Path, doc_id: str, limit: int | None) -> str:
     base = _fixed_workspace_root(root)
     path = _safe_workspace_doc_path(base, doc_id)
     with path.open("r", encoding="utf-8") as document:
@@ -286,7 +286,7 @@ def _read_workspace_text(root: Path, doc_id: str, limit: int) -> str:
                 raise ValueError("不允许通过项目符号链接读取资料。")
         if not os.path.samestat(os.fstat(document.fileno()), os.stat(path)):
             raise ValueError("项目资料路径在读取期间发生变化。")
-        content = document.read(limit + 1)
+        content = document.read() if limit is None else document.read(limit + 1)
     return content
 
 

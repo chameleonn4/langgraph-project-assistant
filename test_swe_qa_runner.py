@@ -194,11 +194,30 @@ class EvaluationMetricTests(unittest.TestCase):
             manifest = {"repositories": []}
             config = _generation_config(object(), questions, manifest)
             self.assertEqual(config["max_retrieval_rounds"], 4)
+            self.assertEqual(config["evidence_tokens_per_call"], 8000)
+            self.assertIsNone(config["evidence_characters_per_call"])
+            self.assertIsNone(config["document_character_limit"])
+            self.assertIsNone(config["search_snippet_character_limit"])
             path = Path(temp_dir) / "run.config.json"
             _freeze_run_config(path, config)
-            changed = _generation_config(object(), questions, manifest, max_retrieval_rounds=2)
+            changed = _generation_config(object(), questions, manifest, evidence_tokens=None,
+                                         max_retrieval_rounds=10)
             with self.assertRaisesRegex(ValueError, "configuration changed"):
                 _freeze_run_config(path, changed)
+
+    def test_generation_config_freezes_unbounded_character_and_token_evidence(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            questions = Path(temp_dir) / "questions.jsonl"
+            questions.write_text("{}\n", encoding="utf-8")
+            config = _generation_config(object(), questions, {"repositories": []},
+                                        evidence_tokens=None, max_retrieval_rounds=10)
+            self.assertIsNone(config["evidence_tokens_per_call"])
+            self.assertIsNone(config["evidence_characters_per_call"])
+            self.assertIsNone(config["document_character_limit"])
+            self.assertIsNone(config["search_snippet_character_limit"])
+            self.assertIsNone(config["indexed_file_size_limit_bytes"])
+            self.assertIsNone(config["indexed_corpus_scan_limit_bytes"])
+            self.assertEqual(config["max_retrieval_rounds"], 10)
 
     def test_resume_skips_success_and_permanent_errors_but_retries_exhausted_cases(self):
         with tempfile.TemporaryDirectory() as temp_dir:

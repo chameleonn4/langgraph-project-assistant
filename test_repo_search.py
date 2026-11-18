@@ -22,6 +22,37 @@ from repo_search import (
 
 
 class RepositorySearchTests(unittest.TestCase):
+    def test_unbounded_evidence_keeps_large_file_and_long_search_line_intact(self):
+        async def scenario(root: Path, index):
+            events = []
+            server = build_project_docs_server(
+                root, dynamic=True, search_index=index, tool_observer=events.append,
+            )
+            search_result = await server.call_tool("search_project_docs", {"query": "needle"})
+            read_result = await server.call_tool("read_project_doc", {"doc_id": "large.txt"})
+            search_text = "\n".join(item.text for item in search_result.content if hasattr(item, "text"))
+            read_text = "\n".join(item.text for item in read_result.content if hasattr(item, "text"))
+            return search_text, read_text, events
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            content = "needle " + "x" * 300_000
+            (root / "large.txt").write_text(content, encoding="utf-8")
+            for searcher_type in (BaselineRepositorySearch, Fts5RepositorySearch):
+                index = searcher_type(root)
+                try:
+                    search_text, read_text, events = asyncio.run(scenario(root, index))
+                finally:
+                    index.close()
+
+                with self.subTest(strategy=searcher_type.__name__):
+                    self.assertGreater(len(search_text), 300_000)
+                    self.assertIn(content, search_text)
+                    self.assertEqual(read_text, content)
+                    self.assertFalse(any(e.get("character_truncated") or e.get("token_truncated")
+                                         or e.get("partial_block") for e in events))
+                    self.assertTrue(all(e.get("token_limit") is None for e in events))
+
     def test_budget_observer_records_omitted_blocks_without_changing_tool_text(self):
         async def scenario(root, index, events):
             server = build_project_docs_server(root, dynamic=True, search_index=index,

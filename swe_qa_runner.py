@@ -65,7 +65,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any],
-                       evidence_tokens: int = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
+                       evidence_tokens: int | None = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
                        max_retrieval_rounds: int = MAX_RETRIEVAL_ROUNDS) -> dict[str, Any]:
     modules = (
         "llm_demo.py", "project_docs.py", "repo_search.py", "swe_qa_runner.py",
@@ -79,6 +79,11 @@ def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any],
         "dataset_revision": manifest.get("dataset_revision"),
         "repositories": manifest["repositories"],
         "evidence_tokens_per_call": evidence_tokens,
+        "evidence_characters_per_call": None,
+        "document_character_limit": None,
+        "search_snippet_character_limit": None,
+        "indexed_file_size_limit_bytes": None,
+        "indexed_corpus_scan_limit_bytes": None,
         "max_retrieval_rounds": max_retrieval_rounds,
         "primary_latency_metric": "net_latency_seconds",
         "trace_schema": 1,
@@ -460,7 +465,7 @@ async def _run_group(
     completed: set[str],
     case_attempts: dict[str, int],
     generation_config_sha256: str,
-    evidence_tokens: int = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
+    evidence_tokens: int | None = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
     max_retrieval_rounds: int = MAX_RETRIEVAL_ROUNDS,
 ) -> None:
     remaining = [case for case in cases if case["case_id"] not in completed]
@@ -531,13 +536,13 @@ async def run_experiment(
     manifest_path: Path,
     output_path: Path,
     model_name: str | None = None,
-    evidence_tokens: int = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
+    evidence_tokens: int | None = MAX_EVIDENCE_TOKENS_PER_TOOL_CALL,
     max_retrieval_rounds: int = MAX_RETRIEVAL_ROUNDS,
 ) -> None:
     if strategy not in {"baseline", "fts5_bm25", "both"}:
         raise ValueError("strategy must be baseline, fts5_bm25, or both.")
-    if type(evidence_tokens) is not int or evidence_tokens < 1:
-        raise ValueError("evidence_tokens must be a positive integer.")
+    if evidence_tokens is not None and (type(evidence_tokens) is not int or evidence_tokens < 1):
+        raise ValueError("evidence_tokens must be None or a positive integer.")
     if type(max_retrieval_rounds) is not int or max_retrieval_rounds < 1:
         raise ValueError("max_retrieval_rounds must be a positive integer.")
     cases = _load_jsonl(questions_path)
@@ -771,6 +776,8 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--output-dir", type=Path, default=Path("benchmark_data/swe_qa_pro/runs"))
     run.add_argument("--model", default=None, help="Override OPENAI_MODEL for generation")
     run.add_argument("--evidence-tokens", type=int, default=MAX_EVIDENCE_TOKENS_PER_TOOL_CALL)
+    run.add_argument("--unbounded-evidence", action="store_true",
+                     help="Disable local character/token limits on retrieved file evidence")
     run.add_argument("--max-retrieval-rounds", type=int, default=MAX_RETRIEVAL_ROUNDS)
 
     judge = subparsers.add_parser("judge", help="Score one run with the pinned official rubric")
@@ -799,7 +806,7 @@ def _run_command(args: argparse.Namespace) -> int:
         manifest_path=args.manifest,
         output_path=args.output_dir,
         model_name=args.model,
-        evidence_tokens=args.evidence_tokens,
+        evidence_tokens=None if args.unbounded_evidence else args.evidence_tokens,
         max_retrieval_rounds=args.max_retrieval_rounds,
     ))
     return 0

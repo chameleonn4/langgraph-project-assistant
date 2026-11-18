@@ -239,7 +239,7 @@ def _eligible_corpus(root: Path) -> Iterable[tuple[str, str]]:
         try:
             content = _read_workspace_text(root, relative, MAX_PROJECT_FILE_SIZE)
             size = len(content.encode("utf-8"))
-            if scanned_bytes + size > MAX_PROJECT_SCAN_BYTES:
+            if MAX_PROJECT_SCAN_BYTES is not None and scanned_bytes + size > MAX_PROJECT_SCAN_BYTES:
                 break
             scanned_bytes += size
         except (OSError, UnicodeError, ValueError):
@@ -261,7 +261,7 @@ class BaselineRepositorySearch:
                 folded = line.casefold()
                 score = sum(folded.count(term) for term in terms)
                 if score:
-                    excerpt = line.strip()[:800]
+                    excerpt = line.strip()
                     rendered = f"{path}:{line_number}: {excerpt}"
                     matches.append((score, path, rendered, line_number, excerpt))
         matches.sort(key=lambda item: (-item[0], item[1], item[2]))
