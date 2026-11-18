@@ -194,6 +194,7 @@ class EvaluationMetricTests(unittest.TestCase):
             manifest = {"repositories": []}
             config = _generation_config(object(), questions, manifest)
             self.assertEqual(config["max_retrieval_rounds"], 4)
+            self.assertEqual(config["max_history_messages"], 20)
             self.assertEqual(config["evidence_tokens_per_call"], 8000)
             self.assertIsNone(config["evidence_characters_per_call"])
             self.assertIsNone(config["document_character_limit"])
@@ -218,6 +219,7 @@ class EvaluationMetricTests(unittest.TestCase):
             self.assertIsNone(config["indexed_file_size_limit_bytes"])
             self.assertIsNone(config["indexed_corpus_scan_limit_bytes"])
             self.assertEqual(config["max_retrieval_rounds"], 10)
+            self.assertEqual(config["max_history_messages"], 20)
 
     def test_resume_skips_success_and_permanent_errors_but_retries_exhausted_cases(self):
         with tempfile.TemporaryDirectory() as temp_dir:

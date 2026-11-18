@@ -11,11 +11,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langchain.mcp import MCPAdapter
 
-from llm_demo import build_graph, create_llm, project_path
+from llm_demo import _bounded_message_history, build_graph, create_llm, project_path
 from memory import LongTermMemoryStore
 from main import build_graph as build_minimal_graph
 from project_docs import ALLOWED_DOCS, build_project_docs_server
@@ -190,6 +190,42 @@ class ProjectDocsTests(unittest.TestCase):
 
 
 class LLMGraphTests(unittest.TestCase):
+    def test_history_window_never_splits_assistant_tool_result_pairs(self):
+        messages = [
+            HumanMessage("question"),
+            AIMessage(content="", tool_calls=[
+                {"name": "search_project_docs", "args": {"query": "first"}, "id": "old-1", "type": "tool_call"},
+                {"name": "read_project_doc", "args": {"doc_id": "README.md"}, "id": "old-2", "type": "tool_call"},
+            ]),
+            ToolMessage(content="first result", tool_call_id="old-1", name="search_project_docs"),
+            ToolMessage(content="second result", tool_call_id="old-2", name="read_project_doc"),
+            AIMessage(content="INSUFFICIENT"),
+            AIMessage(content="", tool_calls=[
+                {"name": "search_project_docs", "args": {"query": "latest"}, "id": "new-1", "type": "tool_call"},
+            ]),
+            ToolMessage(content="latest result", tool_call_id="new-1", name="search_project_docs"),
+            AIMessage(content="INSUFFICIENT"),
+        ]
+
+        history = _bounded_message_history(messages, 6)
+        seen_calls = set()
+        for message in history:
+            if isinstance(message, AIMessage):
+                seen_calls.update(call["id"] for call in message.tool_calls)
+            elif isinstance(message, ToolMessage):
+                self.assertIn(message.tool_call_id, seen_calls)
+        for index, message in enumerate(history):
+            if isinstance(message, AIMessage) and message.tool_calls:
+                following = []
+                for candidate in history[index + 1:]:
+                    if not isinstance(candidate, ToolMessage):
+                        break
+                    following.append(candidate.tool_call_id)
+                self.assertTrue({call["id"] for call in message.tool_calls} <= set(following))
+        self.assertTrue(any(isinstance(message, AIMessage) and message.tool_calls
+                            and message.tool_calls[0]["id"] == "new-1"
+                            for message in history))
+
     def test_missing_api_key_fails_before_building_chat_client(self):
         with patch("llm_demo.load_dotenv"), patch.dict("os.environ", {"OPENAI_API_KEY": ""}, clear=False):
             with self.assertRaisesRegex(ValueError, "缺少 API Key"):
