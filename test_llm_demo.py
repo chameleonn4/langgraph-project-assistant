@@ -365,6 +365,50 @@ class LLMGraphTests(unittest.TestCase):
 
         self.with_mcp_tools(run)
 
+    def test_ten_rounds_complete_with_twenty_message_history_and_paired_tools(self):
+        async def run(tools):
+            responses = []
+            for number in range(10):
+                responses.extend([
+                    AIMessage(content="", tool_calls=[
+                        {"name": "search_project_docs", "args": {"query": "checkpoint"}, "id": f"search-{number}"},
+                        {"name": "read_project_doc", "args": {"doc_id": "README.md"}, "id": f"read-{number}"},
+                    ]),
+                    "INSUFFICIENT",
+                ])
+            model = FakeChatModel([*responses, "现有证据不足，无法确定。", "must remain unused"])
+            planning_windows = []
+
+            async def invoke(runnable, messages, *, node):
+                if node in {"analyze", "plan_followup"}:
+                    history = messages[1:-1] if node == "plan_followup" else messages[1:]
+                    self.assertLessEqual(len(history), 20)
+                    pending = set()
+                    for message in history:
+                        if isinstance(message, AIMessage):
+                            self.assertEqual(pending, set())
+                            pending = {call["id"] for call in message.tool_calls}
+                        elif isinstance(message, ToolMessage):
+                            self.assertIn(message.tool_call_id, pending)
+                            pending.remove(message.tool_call_id)
+                        else:
+                            self.assertEqual(pending, set())
+                    self.assertEqual(pending, set())
+                    planning_windows.append(len(history))
+                return await runnable.ainvoke(messages)
+
+            result = await build_graph(model, tools=tools, max_retrieval_rounds=10,
+                                       model_invoker=invoke).ainvoke({"messages": [HumanMessage("未记录的细节？")]})
+            self.assertEqual(result["retrieval_round"], 10)
+            self.assertEqual(len(result["tool_results"]), 20)
+            self.assertEqual(result["answer"], "现有证据不足，无法确定。")
+            self.assertEqual(result["final_answer_attempts"], 1)
+            self.assertEqual(len(planning_windows), 10)
+            self.assertGreater(max(planning_windows), 12)
+            self.assertEqual(model.responses, ["must remain unused"])
+
+        self.with_mcp_tools(run)
+
     def test_configured_two_round_limit_is_independent_of_four_round_default(self):
         async def run(tools):
             for limit in (2, 4):

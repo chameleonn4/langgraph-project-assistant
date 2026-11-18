@@ -622,6 +622,13 @@ class EvaluationMetricTests(unittest.TestCase):
             run.assert_awaited_once()
             self.assertEqual(run.await_args.kwargs["evidence_tokens"], 4000)
             self.assertEqual(run.await_args.kwargs["max_retrieval_rounds"], 2)
+            run.reset_mock()
+            self.assertEqual(main(["run", "--strategy", "both", "--unbounded-evidence",
+                                   "--max-retrieval-rounds", "10", "--max-history-messages", "20"]), 0)
+            run.assert_awaited_once()
+            self.assertIsNone(run.await_args.kwargs["evidence_tokens"])
+            self.assertEqual(run.await_args.kwargs["max_retrieval_rounds"], 10)
+            self.assertEqual(run.await_args.kwargs["max_history_messages"], 20)
 
         with patch("swe_qa_runner.judge_run", new_callable=AsyncMock) as judge, patch(
             "swe_qa_runner.asyncio.run", side_effect=run_coroutine
