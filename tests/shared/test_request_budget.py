@@ -1,3 +1,4 @@
+# 文件用途：验证模型请求预算及工具消息历史的完整保留。
 from __future__ import annotations
 
 import json

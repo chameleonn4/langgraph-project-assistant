@@ -1,3 +1,4 @@
+# 文件用途：读取并校验 SWE-QA-Pro 实验使用的 JSONL 文件。
 """Shared JSON Lines validation for SWE-QA-Pro input and run artifacts."""
 
 from __future__ import annotations

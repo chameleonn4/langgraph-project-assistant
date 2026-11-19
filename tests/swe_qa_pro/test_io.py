@@ -1,10 +1,11 @@
+# 文件用途：验证 JSONL 输入格式、错误内容和行号提示。
 from __future__ import annotations
 
 import tempfile
 import unittest
 from pathlib import Path
 
-from swe_qa_io import load_jsonl
+from experiments.swe_qa_pro.io import load_jsonl
 
 
 class JsonLinesTests(unittest.TestCase):

@@ -1,3 +1,4 @@
+# 文件用途：记录 SWE-QA-Pro 每次模型请求和响应的诊断信息。
 """Per-case model diagnostics for evaluation, without changing model outputs."""
 
 from __future__ import annotations

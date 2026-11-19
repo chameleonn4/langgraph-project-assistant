@@ -1,3 +1,4 @@
+# 文件用途：验证 Web API 的账户、工作区、会话隔离和流式运行。
 """Behavior tests for web authentication, thread ownership, and graph streaming."""
 
 from __future__ import annotations

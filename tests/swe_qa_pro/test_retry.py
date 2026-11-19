@@ -1,3 +1,4 @@
+# 文件用途：验证模型请求错误分类及暂时失败重试策略。
 from __future__ import annotations
 
 import asyncio
@@ -5,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from llm_retry import (
+from experiments.swe_qa_pro.retry import (
     DEFAULT_RETRY_POLICY,
     FailureClassification,
     ModelRequestFailure,

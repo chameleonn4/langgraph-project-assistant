@@ -1,3 +1,4 @@
+# 文件用途：准备固定版本的 SWE-QA-Pro 问题集和仓库源码快照。
 """Prepare a pinned SWE-QA-Pro sample and its repository source snapshots."""
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from urllib.parse import urlsplit
 
 from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import LocalEntryNotFoundError
-from swe_qa_io import load_jsonl as _load_jsonl
+from .io import load_jsonl as _load_jsonl
 
 DATASET_ID = "TIGER-Lab/SWE-QA-Pro-Bench"
 DATASET_REVISION = "596892dac60b6f500f01a7dc2becb9f66593b7b7"

@@ -1,3 +1,4 @@
+# 文件用途：展示一个仅回显用户输入的最小 LangGraph StateGraph 示例。
 """A tiny, dependency-light StateGraph example that echoes one user input."""
 
 from __future__ import annotations
