@@ -1,3 +1,4 @@
+# 文件用途：验证助手状态图、项目资料工具、本地记忆和会话恢复。
 """离线测试 LangGraph 流程、MCP 只读边界和 SQLite 会话恢复。"""
 
 from __future__ import annotations
@@ -19,6 +20,8 @@ from llm_demo import _bounded_message_history, build_graph, create_llm, project_
 from memory import LongTermMemoryStore
 from main import build_graph as build_minimal_graph
 from project_docs import ALLOWED_DOCS, build_project_docs_server
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 class FakeChatModel:
@@ -52,6 +55,12 @@ def tool_call(name: str, arguments: dict[str, Any], call_id: str) -> AIMessage:
 
 
 class ProjectDocsTests(unittest.TestCase):
+    def test_cli_allowlist_paths_exist_in_the_restructured_project(self):
+        self.assertTrue(ALLOWED_DOCS)
+        for doc_id in ALLOWED_DOCS:
+            with self.subTest(doc_id=doc_id):
+                self.assertTrue((PROJECT_ROOT / doc_id).is_file())
+
     def test_tools_are_read_only_whitelisted_and_bounded(self):
         async def scenario():
             with tempfile.TemporaryDirectory() as directory:
@@ -179,7 +188,7 @@ class ProjectDocsTests(unittest.TestCase):
 
     def test_mcp_adapter_exposes_only_the_two_project_tools(self):
         async def scenario():
-            async with MCPAdapter(build_project_docs_server(Path(__file__).parent)) as adapter:
+            async with MCPAdapter(build_project_docs_server(PROJECT_ROOT)) as adapter:
                 tools = await adapter.list_tools()
             self.assertEqual(
                 {tool.name for tool in tools},
@@ -238,7 +247,7 @@ class LLMGraphTests(unittest.TestCase):
 
     def with_mcp_tools(self, callback):
         async def scenario():
-            async with MCPAdapter(build_project_docs_server(Path(__file__).parent)) as adapter:
+            async with MCPAdapter(build_project_docs_server(PROJECT_ROOT)) as adapter:
                 tools = await adapter.list_tools()
                 return await callback(tools)
 
@@ -729,7 +738,7 @@ class LLMGraphTests(unittest.TestCase):
         self.with_mcp_tools(run)
 
     def test_relative_paths_are_based_on_project(self):
-        self.assertEqual(project_path("models/embeddings"), Path(__file__).resolve().parent / "models/embeddings")
+        self.assertEqual(project_path("models/embeddings"), PROJECT_ROOT / "models/embeddings")
 
     def test_memory_candidate_parser_accepts_supported_formats(self):
         from llm_demo import _parse_memory_candidates

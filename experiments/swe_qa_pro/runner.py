@@ -1,3 +1,4 @@
+# 文件用途：运行、评分并配对比较 SWE-QA-Pro 检索实验。
 """Run and compare the two SWE-QA-Pro retrieval configurations."""
 
 from __future__ import annotations
@@ -21,17 +22,18 @@ from langgraph.checkpoint.memory import MemorySaver
 from langchain.mcp import MCPAdapter
 
 from llm_demo import DEFAULT_MAX_HISTORY_MESSAGES, MAX_RETRIEVAL_ROUNDS, FinalAnswerError, _has_tool_protocol, _message_text, build_graph, create_llm
-from llm_retry import DEFAULT_RETRY_POLICY, ModelRequestFailure, RequestRetrier, classify_model_error
-from project_docs import build_project_docs_server
+from .retry import DEFAULT_RETRY_POLICY, ModelRequestFailure, RequestRetrier, classify_model_error
+from project_docs import DEFAULT_EVIDENCE_TOKENS_PER_TOOL_CALL, build_project_docs_server
 from repo_search import BaselineRepositorySearch, Fts5RepositorySearch
 from request_budget import DEFAULT_OUTPUT_TOKENS, RequestBudget
-from swe_qa_io import load_jsonl as _load_jsonl
-from swe_qa_trace import EvaluationTrace, log_http_request, log_http_response
+from .io import load_jsonl as _load_jsonl
+from .trace import EvaluationTrace, log_http_request, log_http_response
 
 SCORE_FIELDS = ("correctness", "completeness", "relevance", "clarity", "reasoning")
 CITATION_PATTERN = re.compile(r"\[EVIDENCE:([0-9a-f]{16})\]", re.IGNORECASE)
-MAX_EVIDENCE_TOKENS_PER_TOOL_CALL = 8_000
+MAX_EVIDENCE_TOKENS_PER_TOOL_CALL = DEFAULT_EVIDENCE_TOKENS_PER_TOOL_CALL
 TRUNCATION_MARKERS = ("[TRUNCATED]", "[资料已截断]", "本轮证据预算不足以包含证据 ID。")
+PROJECT_DIR = Path(__file__).resolve().parents[2]
 
 
 class ModelUsageRecorder(BaseCallbackHandler):
@@ -72,8 +74,11 @@ def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any],
                        request_context_tokens: int | None = None,
                        reserved_output_tokens: int = DEFAULT_OUTPUT_TOKENS) -> dict[str, Any]:
     modules = (
-        "llm_demo.py", "project_docs.py", "repo_search.py", "swe_qa_runner.py",
-        "swe_qa_io.py", "llm_retry.py", "swe_qa_trace.py", "request_budget.py",
+        "llm_demo.py", "project_docs.py", "repo_search.py", "request_budget.py",
+        "experiments/__init__.py", "experiments/swe_qa_pro/__init__.py",
+        "experiments/swe_qa_pro/prepare.py", "experiments/swe_qa_pro/runner.py",
+        "experiments/swe_qa_pro/local_rag.py", "experiments/swe_qa_pro/io.py",
+        "experiments/swe_qa_pro/trace.py", "experiments/swe_qa_pro/retry.py",
     )
     return {
         "model": str(getattr(llm, "model_name", "fake-model")),
@@ -96,7 +101,7 @@ def _generation_config(llm: Any, questions_path: Path, manifest: dict[str, Any],
         "primary_latency_metric": "net_latency_seconds",
         "trace_schema": 1,
         "model_retry_policy": DEFAULT_RETRY_POLICY.as_dict(),
-        "code_sha256": {name: _sha256_file(Path(__file__).with_name(name)) for name in modules},
+        "code_sha256": {name: _sha256_file(PROJECT_DIR / name) for name in modules},
     }
 
 
@@ -484,9 +489,14 @@ async def _run_group(
     remaining = [case for case in cases if case["case_id"] not in completed]
     if not remaining:
         return
-    searcher_type = BaselineRepositorySearch if strategy == "baseline" else Fts5RepositorySearch
     index_started = time.perf_counter()
-    searcher = searcher_type(repo_root)
+    if strategy in {"local_dense_rerank", "local_hybrid_rerank"}:
+        from .local_rag import LocalVlmRagRepositorySearch
+
+        searcher = LocalVlmRagRepositorySearch(repo_root, strategy=strategy)
+    else:
+        searcher_type = BaselineRepositorySearch if strategy == "baseline" else Fts5RepositorySearch
+        searcher = searcher_type(repo_root)
     index_build_seconds = round(time.perf_counter() - index_started, 4)
     trace = EvaluationTrace()
     server = build_project_docs_server(
@@ -559,8 +569,12 @@ async def run_experiment(
     request_context_tokens: int | None = None,
     reserved_output_tokens: int = DEFAULT_OUTPUT_TOKENS,
 ) -> None:
-    if strategy not in {"baseline", "fts5_bm25", "both"}:
-        raise ValueError("strategy must be baseline, fts5_bm25, or both.")
+    if strategy not in {
+        "baseline", "fts5_bm25", "both", "local_dense_rerank", "local_hybrid_rerank",
+    }:
+        raise ValueError(
+            "strategy must be baseline, fts5_bm25, both, local_dense_rerank, or local_hybrid_rerank."
+        )
     if evidence_tokens is not None and (type(evidence_tokens) is not int or evidence_tokens < 1):
         raise ValueError("evidence_tokens must be None or a positive integer.")
     if type(max_retrieval_rounds) is not int or max_retrieval_rounds < 1:
@@ -574,6 +588,10 @@ async def run_experiment(
     data_dir = manifest_path.parent
     output_dir = output_path
     output_dir.mkdir(parents=True, exist_ok=True)
+    if strategy in {"local_dense_rerank", "local_hybrid_rerank"}:
+        from .local_rag import retrieval_config
+
+        _freeze_run_config(output_dir / "retrieval.config.json", retrieval_config())
     async with httpx.AsyncClient(timeout=60, event_hooks={
         "request": [log_http_request], "response": [log_http_response],
     }) as http_client:
@@ -614,7 +632,7 @@ async def run_experiment(
 def _judge_model(model_name: str | None = None):
     from dotenv import load_dotenv
 
-    load_dotenv(Path(__file__).with_name(".env"), override=False)
+    load_dotenv(PROJECT_DIR / ".env", override=False)
     judge_model = model_name or os.getenv("SWE_QA_JUDGE_MODEL", "").strip() or None
     return create_llm(model_override=judge_model, temperature=0)
 
@@ -798,8 +816,10 @@ def _mean_if_available(rows: list[dict[str, Any]], field: str) -> float | None:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    run = subparsers.add_parser("run", help="Run baseline, FTS5/BM25, or both")
-    run.add_argument("--strategy", choices=("baseline", "fts5_bm25", "both"), required=True)
+    run = subparsers.add_parser("run", help="Run baseline, FTS5/BM25, or local Qwen retrieval")
+    run.add_argument("--strategy", choices=(
+        "baseline", "fts5_bm25", "both", "local_dense_rerank", "local_hybrid_rerank",
+    ), required=True)
     run.add_argument("--questions", type=Path, default=Path("benchmark_data/swe_qa_pro/questions_52.jsonl"))
     run.add_argument("--manifest", type=Path, default=Path("benchmark_data/swe_qa_pro/selection_manifest.json"))
     run.add_argument("--output-dir", type=Path, default=Path("benchmark_data/swe_qa_pro/runs"))

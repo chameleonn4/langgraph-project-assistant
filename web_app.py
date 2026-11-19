@@ -1,3 +1,4 @@
+# 文件用途：运行本机 FastAPI 工作台、账户、工作区、会话和流式图调用。
 """Local authenticated web interface for the LangGraph learning assistant."""
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ from pwdlib import PasswordHash
 
 from llm_demo import _visible_messages, build_graph, create_llm, project_path
 from memory import LocalEmbeddingModel, LongTermMemoryStore
-from project_docs import build_project_docs_server
+from project_docs import tuned_project_docs_server
 
 logger = logging.getLogger("langgraph_web")
 SESSION_COOKIE = "langgraph_session"
@@ -554,12 +555,12 @@ async def _default_runtime(data_dir: Path) -> AsyncIterator[dict[str, Any]]:
                     stack = AsyncExitStack()
                     await stack.__aenter__()
                     try:
+                        server = stack.enter_context(tuned_project_docs_server(
+                            workspace["canonical_path"], dynamic=True,
+                            token_counter=llm.get_num_tokens,
+                        ))
                         adapter = await stack.enter_async_context(
-                            MCPAdapter(
-                                build_project_docs_server(
-                                    workspace["canonical_path"], dynamic=True
-                                )
-                            )
+                            MCPAdapter(server)
                         )
                         graph = build_graph(
                             llm,

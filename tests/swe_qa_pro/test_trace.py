@@ -1,3 +1,4 @@
+# 文件用途：验证实验模型请求诊断记录及请求上下文隔离。
 from __future__ import annotations
 
 import asyncio
@@ -12,9 +13,9 @@ from langchain_openai import ChatOpenAI
 from langchain.mcp import MCPAdapter
 
 from llm_demo import build_graph
-from llm_retry import RequestRetrier
+from experiments.swe_qa_pro.retry import RequestRetrier
 from project_docs import build_project_docs_server
-from swe_qa_trace import EvaluationTrace, log_http_request, log_http_response
+from experiments.swe_qa_pro.trace import EvaluationTrace, log_http_request, log_http_response
 
 
 class EvaluationTraceTests(unittest.TestCase):

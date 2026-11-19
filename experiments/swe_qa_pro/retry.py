@@ -1,3 +1,4 @@
+# 文件用途：分类模型请求错误，并按固定策略重试暂时性失败。
 """Bounded retries for transient OpenAI-compatible model request failures."""
 
 from __future__ import annotations

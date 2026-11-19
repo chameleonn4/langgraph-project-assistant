@@ -1,3 +1,4 @@
+# 文件用途：实现项目源码分块，以及基线和 FTS5/BM25 检索。
 """Comparable baseline and SQLite FTS5/BM25 search over repository snapshots."""
 
 from __future__ import annotations
@@ -277,7 +278,7 @@ class BaselineRepositorySearch:
 class Fts5RepositorySearch:
     """In-memory syntax-aware chunk index ranked with FTS5's BM25 function."""
 
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, *, corpus: Iterable[tuple[str, str]] | None = None):
         self.root = Path(root).resolve()
         try:
             self.connection = sqlite3.connect(":memory:", check_same_thread=False)
@@ -290,12 +291,16 @@ class Fts5RepositorySearch:
         except sqlite3.OperationalError as exc:
             raise RuntimeError("This Python SQLite build does not include FTS5.") from exc
         self._lock = threading.RLock()
-        self._build_index()
+        try:
+            self._build_index(corpus)
+        except Exception:
+            self.connection.close()
+            raise
 
-    def _build_index(self) -> None:
+    def _build_index(self, corpus: Iterable[tuple[str, str]] | None = None) -> None:
         records = []
         seen: set[str] = set()
-        for path, content in _eligible_corpus(self.root):
+        for path, content in (_eligible_corpus(self.root) if corpus is None else corpus):
             for chunk in chunk_text(path, content):
                 if chunk.evidence_id in seen:
                     continue

@@ -1,3 +1,4 @@
+# 文件用途：验证实验运行、评分、引用、重试及命令行参数。
 from __future__ import annotations
 
 import unittest
@@ -11,13 +12,13 @@ from langchain_core.outputs import ChatGeneration, LLMResult
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langchain.mcp import MCPAdapter
-from llm_retry import RequestRetrier
+from experiments.swe_qa_pro.retry import RequestRetrier
 
 from llm_demo import FinalAnswerError, build_graph
 from project_docs import build_project_docs_server
 from repo_search import BaselineRepositorySearch, Fts5RepositorySearch
-from swe_qa_io import load_jsonl
-from swe_qa_runner import (
+from experiments.swe_qa_pro.io import load_jsonl
+from experiments.swe_qa_pro.runner import (
     ModelUsageRecorder,
     _freeze_run_config,
     _generation_config,
@@ -195,7 +196,7 @@ class EvaluationMetricTests(unittest.TestCase):
             config = _generation_config(object(), questions, manifest)
             self.assertEqual(config["max_retrieval_rounds"], 4)
             self.assertEqual(config["max_history_messages"], 20)
-            self.assertEqual(config["evidence_tokens_per_call"], 8000)
+            self.assertEqual(config["evidence_tokens_per_call"], 4000)
             self.assertIsNone(config["evidence_characters_per_call"])
             self.assertIsNone(config["document_character_limit"])
             self.assertIsNone(config["search_snippet_character_limit"])
@@ -222,7 +223,7 @@ class EvaluationMetricTests(unittest.TestCase):
             self.assertEqual(config["max_history_messages"], 20)
 
     def test_generation_config_and_cli_freeze_complete_request_budget(self):
-        from swe_qa_runner import _parser
+        from experiments.swe_qa_pro.runner import _parser
         args = _parser().parse_args(["run", "--strategy", "both", "--unbounded-evidence",
                                     "--request-context-tokens", "131072",
                                     "--max-retrieval-rounds", "10", "--max-history-messages", "20"])
@@ -239,6 +240,16 @@ class EvaluationMetricTests(unittest.TestCase):
             self.assertEqual(config["request_budget"]["reserved_output_tokens"], 8192)
             self.assertIsNone(config["request_budget"]["character_limit"])
             self.assertIn("request_budget.py", config["code_sha256"])
+            self.assertTrue({
+                "experiments/__init__.py",
+                "experiments/swe_qa_pro/__init__.py",
+                "experiments/swe_qa_pro/prepare.py",
+                "experiments/swe_qa_pro/runner.py",
+                "experiments/swe_qa_pro/local_rag.py",
+                "experiments/swe_qa_pro/io.py",
+                "experiments/swe_qa_pro/trace.py",
+                "experiments/swe_qa_pro/retry.py",
+            }.issubset(config["code_sha256"]))
             frozen = Path(temp_dir) / "config.json"
             _freeze_run_config(frozen, config)
             changed = _generation_config(object(), questions, {"repositories": []},
@@ -379,8 +390,8 @@ class EvaluationMetricTests(unittest.TestCase):
             def fast_retrier():
                 return RequestRetrier(sleep=no_wait)
 
-            with patch("swe_qa_runner.create_llm", return_value=fake_model), patch(
-                "swe_qa_runner.RequestRetrier", side_effect=fast_retrier
+            with patch("experiments.swe_qa_pro.runner.create_llm", return_value=fake_model), patch(
+                "experiments.swe_qa_pro.runner.RequestRetrier", side_effect=fast_retrier
             ):
                 asyncio.run(run_experiment(
                     strategy="baseline",
@@ -388,7 +399,7 @@ class EvaluationMetricTests(unittest.TestCase):
                     manifest_path=manifest,
                     output_path=output_dir,
                 ))
-            with patch("swe_qa_runner.create_llm", return_value=FakeChatModel(evidence_id)):
+            with patch("experiments.swe_qa_pro.runner.create_llm", return_value=FakeChatModel(evidence_id)):
                 asyncio.run(run_experiment(
                     strategy="baseline",
                     questions_path=questions,
@@ -412,7 +423,7 @@ class EvaluationMetricTests(unittest.TestCase):
             self.assertEqual([item["node"] for item in results[0]["model_diagnostics"]],
                              ["analyze", "assess_evidence", "final_answer"])
             self.assertEqual(results[0]["tool_budget_events"][0]["query"], "checkout")
-            self.assertEqual(results[0]["tool_budget_events"][0]["token_limit"], 8000)
+            self.assertEqual(results[0]["tool_budget_events"][0]["token_limit"], 4000)
             self.assertTrue(Path(results[0]["trace_file"]).is_file())
 
     def test_summary_uses_net_time_for_all_attempted_cases_and_preserves_wall_time(self):
@@ -462,8 +473,8 @@ class EvaluationMetricTests(unittest.TestCase):
 
             models = [AlwaysUnavailableChatModel(), AlwaysUnavailableChatModel()]
             for model in models:
-                with patch("swe_qa_runner.create_llm", return_value=model), patch(
-                    "swe_qa_runner.RequestRetrier", side_effect=fast_retrier
+                with patch("experiments.swe_qa_pro.runner.create_llm", return_value=model), patch(
+                    "experiments.swe_qa_pro.runner.RequestRetrier", side_effect=fast_retrier
                 ):
                     asyncio.run(run_experiment(
                         strategy="baseline",
@@ -503,7 +514,7 @@ class EvaluationMetricTests(unittest.TestCase):
             output = root / "judged.jsonl"
             fake_judge = FakeJudgeModel()
 
-            with patch("swe_qa_runner._judge_model", return_value=fake_judge):
+            with patch("experiments.swe_qa_pro.runner._judge_model", return_value=fake_judge):
                 asyncio.run(judge_run(
                     input_path=candidate,
                     prompt_path=prompt,
@@ -538,8 +549,8 @@ class EvaluationMetricTests(unittest.TestCase):
                 return RequestRetrier(sleep=no_wait)
 
             model = FakeRateLimitedJudgeModel()
-            with patch("swe_qa_runner._judge_model", return_value=model), patch(
-                "swe_qa_runner.RequestRetrier", side_effect=fast_retrier
+            with patch("experiments.swe_qa_pro.runner._judge_model", return_value=model), patch(
+                "experiments.swe_qa_pro.runner.RequestRetrier", side_effect=fast_retrier
             ):
                 asyncio.run(judge_run(input_path=input_path, prompt_path=prompt_path, output_path=output_path))
             row = load_jsonl(output_path)[0]
@@ -563,7 +574,7 @@ class EvaluationMetricTests(unittest.TestCase):
             output_path = root / "judged.jsonl"
             invalid = InvalidFakeJudgeModel()
 
-            with patch("swe_qa_runner._judge_model", return_value=invalid):
+            with patch("experiments.swe_qa_pro.runner._judge_model", return_value=invalid):
                 for _ in range(2):
                     asyncio.run(judge_run(input_path=input_path, prompt_path=prompt_path, output_path=output_path))
 
@@ -586,7 +597,7 @@ class EvaluationMetricTests(unittest.TestCase):
             fake_judge.openai_api_base = "http://judge.example/v1"
             fake_judge.temperature = 0
 
-            with patch("swe_qa_runner._judge_model", return_value=fake_judge):
+            with patch("experiments.swe_qa_pro.runner._judge_model", return_value=fake_judge):
                 for _ in range(2):
                     asyncio.run(judge_run(input_path=input_path, prompt_path=prompt_path, output_path=output_path))
 
@@ -606,7 +617,7 @@ class EvaluationMetricTests(unittest.TestCase):
             output_path = root / "judged.jsonl"
             fake_judge = FakeJudgeModel()
             fake_judge.openai_api_base = "http://first.example/v1"
-            with patch("swe_qa_runner._judge_model", return_value=fake_judge):
+            with patch("experiments.swe_qa_pro.runner._judge_model", return_value=fake_judge):
                 asyncio.run(judge_run(input_path=input_path, prompt_path=prompt_path, output_path=output_path))
                 fake_judge.openai_api_base = "http://second.example/v1"
                 with self.assertRaisesRegex(ValueError, "configuration changed"):
@@ -639,8 +650,8 @@ class EvaluationMetricTests(unittest.TestCase):
             finally:
                 loop.close()
 
-        with patch("swe_qa_runner.run_experiment", new_callable=AsyncMock) as run, patch(
-            "swe_qa_runner.asyncio.run", side_effect=run_coroutine
+        with patch("experiments.swe_qa_pro.runner.run_experiment", new_callable=AsyncMock) as run, patch(
+            "experiments.swe_qa_pro.runner.asyncio.run", side_effect=run_coroutine
         ):
             self.assertEqual(main(["run", "--strategy", "baseline", "--evidence-tokens", "4000",
                                    "--max-retrieval-rounds", "2"]), 0)
@@ -655,8 +666,8 @@ class EvaluationMetricTests(unittest.TestCase):
             self.assertEqual(run.await_args.kwargs["max_retrieval_rounds"], 10)
             self.assertEqual(run.await_args.kwargs["max_history_messages"], 20)
 
-        with patch("swe_qa_runner.judge_run", new_callable=AsyncMock) as judge, patch(
-            "swe_qa_runner.asyncio.run", side_effect=run_coroutine
+        with patch("experiments.swe_qa_pro.runner.judge_run", new_callable=AsyncMock) as judge, patch(
+            "experiments.swe_qa_pro.runner.asyncio.run", side_effect=run_coroutine
         ):
             self.assertEqual(main(["judge", "--input", "input.jsonl", "--output", "out.jsonl"]), 0)
             judge.assert_awaited_once()

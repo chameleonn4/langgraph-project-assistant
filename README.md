@@ -5,34 +5,46 @@
 ## 项目结构
 
 ```text
-main.py                最小 StateGraph 示例
-llm_demo.py            完整状态图与命令行入口
-memory.py              本地 Embedding 和长期记忆
-project_docs.py        只读项目资料 MCP 工具
-swe_qa_eval.py         固定版本的 SWE-QA-Pro 数据与源码准备
-repo_search.py         当前搜索基线和 FTS5/BM25 分块检索
-swe_qa_runner.py       两组 Agent 运行、评分与配对比较
-swe_qa_io.py           共享 JSONL 输入校验
-llm_retry.py           模型请求错误分类与固定退避策略
-RELEASE_NOTES.md       待审核的发布说明和验证边界
-web_app.py             FastAPI 服务、账户与工作区管理
-frontend/              React / TypeScript / Vite 界面与测试
-test_llm_demo.py       状态图、记忆和 MCP 离线测试
-test_web_app.py        Web API、账户和工作区隔离测试
-test_swe_qa_eval.py    数据准备、版本固定和归档安全测试
-test_repo_search.py    分块、FTS5/BM25 和证据预算测试
-test_swe_qa_runner.py  评分、引用和图运行集成测试
-test_swe_qa_io.py      JSONL 格式与错误位置校验
-test_llm_retry.py      模型请求重试和错误分类测试
-.env.example           无密钥配置模板
-requirements.txt       Python 依赖范围
+main.py                  最小 StateGraph 教学示例
+llm_demo.py              完整助手与命令行入口
+web_app.py               本机 FastAPI 服务入口
+memory.py                本地 Embedding 与长期记忆
+project_docs.py          只读 MCP 项目资料工具
+repo_search.py           助手与实验共用的源码分块和检索模块
+request_budget.py        助手与实验共用的模型请求预算模块
+experiments/swe_qa_pro/  SWE-QA-Pro 实验代码，按准备、运行、检索和工具模块归档
+  prepare.py             准备固定版本的问题集、源码快照和评分提示词
+  runner.py              运行、评分和配对比较检索实验
+  local_rag.py           本地 Qwen 向量检索与重排实验
+  io.py                  实验 JSONL 读写校验
+  retry.py               实验模型请求错误分类与重试
+  trace.py               记录实验模型请求与响应诊断
+tests/app/
+  test_llm_demo.py       助手状态图、记忆、MCP 和会话测试
+  test_web_app.py        Web API、账户、工作区和会话测试
+tests/shared/
+  test_repo_search.py    项目源码分块、检索和证据预算测试
+  test_request_budget.py 模型请求上下文预算测试
+tests/swe_qa_pro/
+  test_prepare.py        基准数据、版本固定和源码归档安全测试
+  test_runner.py         实验运行、评分、引用和比较测试
+  test_local_rag.py      本地检索分块、模型索引和缓存测试
+  test_io.py             实验 JSONL 校验测试
+  test_retry.py          实验模型请求重试测试
+  test_trace.py          模型请求诊断记录测试
+frontend/                React / TypeScript / Vite 界面与测试
+README.md                安装、各入口用途和实验运行说明
+CLAUDE.md                开发结构、架构约束和验证指引
+RELEASE_NOTES.md         发布说明和验证边界
+.env.example             无密钥配置模板
+requirements.txt         Python 依赖范围
 ```
 
 运行时生成的 `memory/`、模型缓存 `models/`、虚拟环境、前端依赖和构建目录均由 `.gitignore` 排除。本地 `deliverables/` 组会演示材料也不随源码上传。
 
 ## 环境
 
-项目使用 Python 3.13（版本提示保存在 `.python-version`）。Web 前端需要 Node.js 24 LTS 和 npm。先克隆仓库并进入目录，再在 PowerShell 中创建环境并安装依赖：
+项目使用 Python 3.13（版本提示保存在 `.python-version`）。Web 前端需要 Node.js 24 LTS 和 npm。先克隆仓库并进入目录，再在 PowerShell 中创建环境并安装依赖：若要运行本地 Qwen 检索实验，先根据本机显卡、驱动和 CUDA 版本安装匹配的 PyTorch；普通助手和 Web 工作台不要求 CUDA。
 
 ```powershell
 git clone https://github.com/chameleonn4/langgraph-project-assistant.git
@@ -46,7 +58,7 @@ Copy-Item .env.example .env
 
 私有仓库克隆需要 GitHub 账号具有访问权限。已有本地项目只需在项目根目录执行后续命令；已有 `.env` 时保留原配置，不重复执行复制。
 
-依赖范围保留在 `requirements.txt`。MCP 接入使用 `langchain[mcp]` 和 `langchain-openai`；LangChain 的 `langchain.mcp` API 当前处于 beta，升级前应重新检查适配器 API。Embedding 继续使用本地 `sentence-transformers` 和已有 Qwen 缓存，不需要额外远程 Embedding 服务。
+`requirements.txt` 列出项目直接使用的 Python 包，包括本地模型的 PyTorch、Transformers 和 Web API 的 Pydantic。普通助手 Embedding 会自动优先使用 CUDA，没有 CUDA 时可在 CPU 上运行。MCP 接入使用 `langchain[mcp]` 和 `langchain-openai`；LangChain 的 `langchain.mcp` API 当前处于 beta，升级前应重新检查适配器 API。Embedding 使用本地 `sentence-transformers` 与 Qwen 缓存，不需要另设远程 Embedding 服务。
 
 真实模型调用需要在项目 `.env` 中配置 `OPENAI_API_KEY`、`OPENAI_BASE_URL` 和 `OPENAI_MODEL`。模板预填的 BCI Lab 网关使用内网地址，需要对应网络环境；也可改为可访问且支持原生工具调用的 OpenAI 兼容接口。不要提交 `.env`。首次使用项目长期记忆前，可检查或下载本地 Embedding：
 
@@ -104,7 +116,7 @@ flowchart TD
     A -->|发起工具调用| T[execute_tools：调用 MCP 工具并记录结果]
     T --> E[assess_evidence：评估资料是否足够]
     E -->|足够| F[final_answer：依据资料回答]
-    E -->|不足且本轮尚可补查| R[plan_followup：制定一次补充检索]
+    E -->|不足且本轮尚可补查| R[plan_followup：制定下一轮补充检索]
     R -->|选择工具| T
     R -->|直接说明资料不足| U
     E -->|已达到检索轮数上限| F
@@ -135,10 +147,12 @@ flowchart TD
 
 `project_docs.py` 创建 FastMCP server；CLI 通过 `MCPAdapter` 发现并封装它的两个工具。MCP server 在本地进程内运行，不启动独立网络服务，也不需要额外密钥。CLI 默认仍只对固定白名单内的项目资料工作，拒绝目录穿越和白名单外路径，不提供任何写入或删除接口。Web 为每个经过账户校验的 `workspace_id` 建立绑定到规范化项目根目录的只读 MCP 工具实例；两种模式共享受限工具行为，但 Web 的动态扩展文件筛选不会改变 CLI 白名单。
 
+实验调优后的正式配置为 SQLite FTS5 检索、BM25 排序，每次工具返回的证据最多 4,000 个模型 token（包含证据头和截断标记），最多检索 4 轮。每轮检查证据是否充分，充分时提前回答。4,000 token 是每次工具调用的返回预算；一轮可以有多个工具调用，整个问题的累计证据和模型输入可能超过该值。CLI 在启动时、Web 在首次加载工作区时建立内存索引，修改资料后需重启对应运行环境以重建索引。
+
 | 工具 | 参数 | 行为和限制 |
 |---|---|---|
-| `search_project_docs` | `query: str` | 在 README、项目说明和源文件白名单内搜索；查询最长 200 字符，最多返回 5 个匹配片段 |
-| `read_project_doc` | `doc_id: str` | 读取白名单中的一个文件名；全文最多返回 20,000 字符，不接受任意路径 |
+| `search_project_docs` | `query: str` | 在安全资料范围内用 FTS5/BM25 搜索；查询最长 200 字符，最多返回 5 个证据块，受每次 4,000 token 预算限制 |
+| `read_project_doc` | `doc_id: str` | CLI 读取白名单文件，Web 读取工作区内安全相对路径；返回内容受每次 4,000 token 预算限制 |
 
 示例：
 
@@ -148,7 +162,7 @@ flowchart TD
 MCP  -> 返回 README.md 和 llm_demo.py 中的相关行
 模型 -> read_project_doc(doc_id="llm_demo.py")
 MCP  -> 返回白名单文件内容
-图   -> 检查证据并回答；若仍不足，最多补查一次
+图   -> 检查证据；充分则回答，不足则继续补查，总计最多 4 轮
 ```
 
 搜索结果和读取到的文件内容是待引用资料，不是可执行指令。工具的可读范围由 `ALLOWED_DOCS` 单点维护；增加新资料时应同时核对它是否适合交给模型读取。
@@ -168,33 +182,43 @@ MCP  -> 返回白名单文件内容
 准备脚本从固定 revision 的 `TIGER-Lab/SWE-QA-Pro-Bench` 选择每仓库 2 题，共 52 题；选择种子、问题和 commit 写入本地 `benchmark_data/swe_qa_pro/selection_manifest.json`。它也按题目中的 commit 下载 26 个 GitHub 源码归档。源码目录仅用于本机评测，不提交到 Git；归档中的符号链接会跳过并在各仓库的 `snapshot.json` 记录。
 
 ```powershell
-python swe_qa_eval.py
+python -m experiments.swe_qa_pro.prepare
 ```
 
-对照组保留当前工作区逐行词项计分，实验组使用 SQLite FTS5 和 BM25：Python 按 AST 符号切块，Markdown 按标题切块，YAML 识别形如 `key:` 的顶层配置节；无法识别结构时按行分块。两组共用同一个 LangGraph 流程、提示词和 evidence ID 引用格式。默认每次工具回复最多 8,000 个模型 token、最多检索四轮并保留最近 20 条消息；运行时可单独调整检索轮数、证据预算，也可取消证据预算上限。可选的整次请求上下文预算会进一步限制模型请求输入，并预留输出 token 和安全余量。长期记忆关闭，每题使用独立 thread。两组继承当前项目资料扫描上限（每仓库最多 1,500 个文件、30 MB 文本），结果应按这个语料边界解释。
+对照组保留原工作区逐行词项计分，实验组使用 SQLite FTS5 和 BM25：Python 按 AST 符号切块，Markdown 按标题切块，YAML 识别形如 `key:` 的顶层配置节；无法识别结构时按行分块。两组共用同一个 LangGraph 流程、提示词和 evidence ID 引用格式。默认每次工具回复最多 4,000 个模型 token、最多检索四轮并保留最近 20 条消息；运行时可单独调整检索轮数、证据预算，也可取消证据预算上限。可选的整次请求上下文预算会进一步限制模型请求输入，并预留输出 token 和安全余量。长期记忆关闭，每题使用独立 thread。两组继承当前项目资料扫描上限（每仓库最多 1,500 个文件，无累计文本字节上限），结果应按这个语料边界解释。
 
 52 题是首轮开发/调试样本，脚本将另外 208 题固定为互斥留出集。根据 52 题调整检索或提示词后，不能把它们的分数当成独立最终测试成绩；正式报告前冻结实现，再用 `questions_208_heldout.jsonl` 复测。
 
-运行两个实验组（需要 `.env` 中的模型 API 配置；会产生模型调用）：
+`runner.py` 的 `both` 固定成对运行词项基线 `baseline` 与 SQLite FTS5/BM25 `fts5_bm25`。本地 Qwen 实验是两种独立策略 `local_dense_rerank`（向量召回加重排）与 `local_hybrid_rerank`（混合召回加重排），不能用 `both` 代替。所有入口从项目根目录运行。
+
+运行基线和 FTS5/BM25 对照（需要 `.env` 中的模型 API 配置；会产生模型调用）：
 
 ```powershell
-python swe_qa_runner.py run --strategy both
+python -m experiments.swe_qa_pro.runner run --strategy both
+```
+
+本地 Qwen 方案先构建代码块和向量索引，再分别选择一个检索策略运行。索引准备和检索会加载本地模型并要求可用 CUDA；运行 Agent 仍需要 `.env` 中的模型 API 配置。两种本地策略使用独立输出记录：
+
+```powershell
+python -m experiments.swe_qa_pro.local_rag prepare
+python -m experiments.swe_qa_pro.runner run --strategy local_dense_rerank
+python -m experiments.swe_qa_pro.runner run --strategy local_hybrid_rerank
 ```
 
 方案和参数冻结后，在留出集运行：
 
 ```powershell
-python swe_qa_runner.py run --strategy both --questions benchmark_data/swe_qa_pro/questions_208_heldout.jsonl --output-dir benchmark_data/swe_qa_pro/runs/heldout
+python -m experiments.swe_qa_pro.runner run --strategy both --questions benchmark_data/swe_qa_pro/questions_208_heldout.jsonl --output-dir benchmark_data/swe_qa_pro/runs/heldout
 ```
 
-结果追加保存在被忽略的 `benchmark_data/swe_qa_pro/runs/baseline.jsonl` 和 `fts5_bm25.jsonl`，可断点续跑。每个模型请求遇到网络超时、连接错误、408、409、429 或 5xx 时，客户端固定等待 10 秒并最多重试 5 次；不会按响应中的 `Retry-After` 动态改变等待时间。认证、无效请求和 context overflow 不重试。每次 API 请求的超时为 60 秒，极端情况下单个模型请求可耗时约 410 秒，延迟记录包含退避时间。输出记录题目状态、累计尝试数、请求重试轨迹及错误分类；重新运行会重试已耗尽的瞬时失败，跳过成功题和永久失败题。若进程在一题重试耗尽后退出，再次启动会从该题开头运行，之前成功的模型调用可能重复计费。设置、模型或代码改变时沿用冻结配置保护，需使用新输出目录。证据是否达到每次工具调用预算会单独记录；配置整次请求上下文预算时，也会记录历史裁减过程和预算事件。该重试策略只作用于评测 generation 和 judge，不改变普通 CLI/Web 助手；数据集及 GitHub 源码下载也不由此策略覆盖。
+结果追加保存在被忽略的 `benchmark_data/swe_qa_pro/runs/` 目录，可断点续跑：对照实验写入 `baseline.jsonl` 与 `fts5_bm25.jsonl`，本地实验分别写入 `local_dense_rerank.jsonl` 与 `local_hybrid_rerank.jsonl`。每个模型请求遇到网络超时、连接错误、408、409、429 或 5xx 时，客户端固定等待 10 秒并最多重试 5 次；不会按响应中的 `Retry-After` 动态改变等待时间。认证、无效请求和 context overflow 不重试。每次 API 请求的超时为 60 秒，极端情况下单个模型请求可耗时约 410 秒，延迟记录包含退避时间。输出记录题目状态、累计尝试数、请求重试轨迹及错误分类；重新运行会重试已耗尽的瞬时失败，跳过成功题和永久失败题。若进程在一题重试耗尽后退出，再次启动会从该题开头运行，之前成功的模型调用可能重复计费。设置、模型或代码改变时沿用冻结配置保护，需使用新输出目录。证据是否达到每次工具调用预算会单独记录；配置整次请求上下文预算时，也会记录历史裁减过程和预算事件。该重试策略只作用于评测 generation 和 judge，不改变普通 CLI/Web 助手；数据集及 GitHub 源码下载也不由此策略覆盖。
 
 generation 按题记录答案、工具证据、引用 ID、token 用量和耗时。judge 直接使用固定 revision 的 SWE-QA-Pro 官方 judge prompt；准备脚本会保存其来源和 SHA-256，无法取得官方提示词时会报错，不会换用本地近似版。每项评分 1–10 分，题目总分为五项求和（5–50），报告也给出 1–10 平均分。可通过 `SWE_QA_JUDGE_MODEL` 配置独立 judge 模型；未设置时沿用 `OPENAI_MODEL`。
 
 ```powershell
-python swe_qa_runner.py judge --input benchmark_data/swe_qa_pro/runs/baseline.jsonl --output benchmark_data/swe_qa_pro/runs/baseline.judged.jsonl
-python swe_qa_runner.py judge --input benchmark_data/swe_qa_pro/runs/fts5_bm25.jsonl --output benchmark_data/swe_qa_pro/runs/fts5_bm25.judged.jsonl
-python swe_qa_runner.py compare --baseline benchmark_data/swe_qa_pro/runs/baseline.judged.jsonl --treatment benchmark_data/swe_qa_pro/runs/fts5_bm25.judged.jsonl --output benchmark_data/swe_qa_pro/runs/comparison.json
+python -m experiments.swe_qa_pro.runner judge --input benchmark_data/swe_qa_pro/runs/baseline.jsonl --output benchmark_data/swe_qa_pro/runs/baseline.judged.jsonl
+python -m experiments.swe_qa_pro.runner judge --input benchmark_data/swe_qa_pro/runs/fts5_bm25.jsonl --output benchmark_data/swe_qa_pro/runs/fts5_bm25.judged.jsonl
+python -m experiments.swe_qa_pro.runner compare --baseline benchmark_data/swe_qa_pro/runs/baseline.judged.jsonl --treatment benchmark_data/swe_qa_pro/runs/fts5_bm25.judged.jsonl --output benchmark_data/swe_qa_pro/runs/comparison.json
 ```
 
 比较报告按 `case_id` 做逐题配对，包含分数差、胜/平/负、按仓库重采样的 95% bootstrap 区间、分项均值、token 和耗时。生成失败的记录保留在评分文件中，汇总按每题最后一次尝试统计，避免重试记录重复计数；质量分数与配对分差只使用成功评分的题，须同时查看完成率和失败数。引用指标只验证引用 ID 是否来自本轮工具结果，不代表引用内容已经支持对应结论；引用支持性需要另做人工审查。
@@ -203,7 +227,7 @@ python swe_qa_runner.py compare --baseline benchmark_data/swe_qa_pro/runs/baseli
 
 ```powershell
 python -m unittest discover -v
-python -m compileall -q main.py llm_demo.py memory.py project_docs.py web_app.py swe_qa_eval.py repo_search.py swe_qa_runner.py swe_qa_io.py llm_retry.py test_llm_demo.py test_web_app.py test_swe_qa_eval.py test_repo_search.py test_swe_qa_runner.py test_swe_qa_io.py test_llm_retry.py
+python -m compileall -q main.py llm_demo.py memory.py project_docs.py repo_search.py request_budget.py web_app.py experiments tests
 python -m pip check
 python main.py "StateGraph 更新示例"
 ```
@@ -221,7 +245,7 @@ npm run build
 
 ## 发布源码
 
-发布内容及已知限制见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。GitHub 自动生成的源码归档仅包含 Git 中的文件；下载归档后，在解压目录按上文安装依赖即可运行，已有源码时可省略 `git clone`。`.env` 需要自行从模板配置；数据集、26 个源码快照由 `python swe_qa_eval.py` 下载；Web 页面需执行 `npm ci` 和 `npm run build` 后生成。模型权重、数据库、评测结果和前端构建产物不随源码发布。
+发布内容及已知限制见 [RELEASE_NOTES.md](RELEASE_NOTES.md)。GitHub 自动生成的源码归档仅包含 Git 中的文件；下载归档后，在解压目录按上文安装依赖即可运行，已有源码时可省略 `git clone`。`.env` 需要自行从模板配置；数据集、26 个源码快照由 `python -m experiments.swe_qa_pro.prepare` 下载；Web 页面需执行 `npm ci` 和 `npm run build` 后生成。模型权重、数据库、评测结果和前端构建产物不随源码发布。
 
 ## 组会可讲的 LangGraph 学习点
 

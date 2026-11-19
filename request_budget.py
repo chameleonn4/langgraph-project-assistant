@@ -1,3 +1,4 @@
+# 文件用途：裁剪模型请求上下文，同时保留成对工具历史和有效证据。
 """Fit complete model requests while keeping tool history and evidence JSON valid."""
 
 from __future__ import annotations

@@ -1,9 +1,11 @@
+# 文件用途：提供只读 MCP 项目资料搜索、读取和证据长度限制。
 """Expose a small, read-only view of this project's teaching materials over MCP."""
 
 from __future__ import annotations
 
 import re
 import os
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
@@ -18,10 +20,11 @@ ALLOWED_DOCS = (
     "memory.py",
     "project_docs.py",
     "requirements.txt",
-    "test_llm_demo.py",
+    "tests/app/test_llm_demo.py",
 )
 MAX_QUERY_LENGTH = 200
 MAX_RESULTS = 5
+DEFAULT_EVIDENCE_TOKENS_PER_TOOL_CALL = 4_000
 MAX_SNIPPET_LENGTH: int | None = None
 MAX_DOCUMENT_LENGTH: int | None = None
 MAX_PROJECT_FILES = 1500
@@ -352,6 +355,42 @@ def _fit_evidence_blocks(
             token_counter=token_counter,
         )
     return "\n\n".join(accepted)
+
+
+@contextmanager
+def tuned_project_docs_server(
+    root: str | Path = PROJECT_ROOT,
+    *,
+    dynamic: bool = False,
+    token_counter: Callable[[str], int],
+):
+    """Production FTS5/BM25 tools with the selected per-call evidence budget."""
+    from repo_search import Fts5RepositorySearch
+
+    project_root = Path(root).resolve()
+    if not project_root.is_dir():
+        raise ValueError("项目目录不存在或不可访问。")
+
+    def allowed_corpus():
+        for doc_id in ALLOWED_DOCS:
+            if not (project_root / doc_id).is_file():
+                continue
+            try:
+                yield doc_id, _read(project_root, doc_id)
+            except (OSError, UnicodeError, ValueError):
+                continue
+
+    index = Fts5RepositorySearch(project_root, corpus=None if dynamic else allowed_corpus())
+    try:
+        yield build_project_docs_server(
+            project_root,
+            dynamic=dynamic,
+            search_index=index,
+            evidence_budget_tokens=DEFAULT_EVIDENCE_TOKENS_PER_TOOL_CALL,
+            token_counter=token_counter,
+        )
+    finally:
+        index.close()
 
 
 def build_project_docs_server(

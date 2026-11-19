@@ -1,3 +1,4 @@
+# 文件用途：验证基准数据准备、版本固定和源码归档安全。
 from __future__ import annotations
 
 import unittest
@@ -12,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 from huggingface_hub.errors import LocalEntryNotFoundError
 
-from swe_qa_eval import (
+from experiments.swe_qa_pro.prepare import (
     OFFICIAL_JUDGE_PROMPT_SOURCE,
     RepositoryPin,
     _download_snapshot,
@@ -255,9 +256,9 @@ class BenchmarkPreparationTests(unittest.TestCase):
     def test_text_download_retries_a_transient_connection_failure(self):
         response = io.BytesIO(b"pinned text")
         with patch(
-            "swe_qa_eval.urllib.request.urlopen",
+            "experiments.swe_qa_pro.prepare.urllib.request.urlopen",
             side_effect=[urllib.error.URLError("temporary reset"), response],
-        ) as urlopen, patch("swe_qa_eval.time.sleep"):
+        ) as urlopen, patch("experiments.swe_qa_pro.prepare.time.sleep"):
             text = _fetch_text("https://example.com/pinned.txt")
 
         self.assertEqual(text, "pinned text")
@@ -265,7 +266,7 @@ class BenchmarkPreparationTests(unittest.TestCase):
 
     def test_dataset_loader_uses_pinned_local_cache_before_network(self):
         with patch(
-            "swe_qa_eval.hf_hub_download",
+            "experiments.swe_qa_pro.prepare.hf_hub_download",
             side_effect=[LocalEntryNotFoundError("not cached"), "C:/cache/test.jsonl"],
         ) as download:
             path = _download_dataset_path()
@@ -312,7 +313,7 @@ class BenchmarkPreparationTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temp_dir:
             output_dir = Path(temp_dir)
-            with patch("swe_qa_eval._fetch_pinned_judge_prompt", return_value=prompt) as fetch:
+            with patch("experiments.swe_qa_pro.prepare._fetch_pinned_judge_prompt", return_value=prompt) as fetch:
                 first_text, first_source = _prepare_judge_prompt(output_dir, None)
             self.assertEqual(
                 hashlib.sha256((output_dir / "judge_prompt.txt").read_bytes()).hexdigest(),
@@ -322,7 +323,7 @@ class BenchmarkPreparationTests(unittest.TestCase):
                 "judge_prompt_source": OFFICIAL_JUDGE_PROMPT_SOURCE,
                 "judge_prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
             }
-            with patch("swe_qa_eval._fetch_pinned_judge_prompt", side_effect=AssertionError("unexpected fetch")):
+            with patch("experiments.swe_qa_pro.prepare._fetch_pinned_judge_prompt", side_effect=AssertionError("unexpected fetch")):
                 second_text, second_source = _prepare_judge_prompt(output_dir, manifest)
 
         self.assertEqual(fetch.call_count, 1)
@@ -333,7 +334,7 @@ class BenchmarkPreparationTests(unittest.TestCase):
 
     def test_judge_prompt_download_failure_does_not_write_a_local_substitute(self):
         with tempfile.TemporaryDirectory() as temp_dir, patch(
-            "swe_qa_eval._fetch_pinned_judge_prompt",
+            "experiments.swe_qa_pro.prepare._fetch_pinned_judge_prompt",
             side_effect=urllib.error.URLError("offline"),
         ):
             output_dir = Path(temp_dir)
@@ -372,9 +373,9 @@ class BenchmarkPreparationTests(unittest.TestCase):
                 "Score correctness completeness relevance clarity reasoning.\n"
                 "Question:{question}\nReference:{reference}\nCandidate:{candidate}\n"
             )
-            with patch("swe_qa_eval._download_dataset_path", return_value=source), patch(
-                "swe_qa_eval._fetch_pinned_repository_manifest", return_value=repo_text
-            ), patch("swe_qa_eval._fetch_pinned_judge_prompt", return_value=prompt):
+            with patch("experiments.swe_qa_pro.prepare._download_dataset_path", return_value=source), patch(
+                "experiments.swe_qa_pro.prepare._fetch_pinned_repository_manifest", return_value=repo_text
+            ), patch("experiments.swe_qa_pro.prepare._fetch_pinned_judge_prompt", return_value=prompt):
                 manifest = prepare_benchmark(output, download_repositories=False)
 
             selected = [
@@ -411,10 +412,10 @@ class BenchmarkPreparationTests(unittest.TestCase):
                 for repo in ("owner/alpha", "owner/beta")
             )
             prompt = "Question:{question}\nReference:{reference}\nCandidate:{candidate}"
-            with patch("swe_qa_eval._download_dataset_path", return_value=source), patch(
-                "swe_qa_eval._fetch_pinned_repository_manifest", return_value=repo_text
-            ), patch("swe_qa_eval._fetch_pinned_judge_prompt", return_value=prompt), patch(
-                "swe_qa_eval._download_snapshot", return_value="downloaded"
+            with patch("experiments.swe_qa_pro.prepare._download_dataset_path", return_value=source), patch(
+                "experiments.swe_qa_pro.prepare._fetch_pinned_repository_manifest", return_value=repo_text
+            ), patch("experiments.swe_qa_pro.prepare._fetch_pinned_judge_prompt", return_value=prompt), patch(
+                "experiments.swe_qa_pro.prepare._download_snapshot", return_value="downloaded"
             ) as download:
                 manifest = prepare_benchmark(output, download_repositories=True)
 
@@ -440,9 +441,9 @@ class BenchmarkPreparationTests(unittest.TestCase):
                 "judge_prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
                 "repositories": [{"repo": "owner/alpha", "commit_id": commit_id}],
             }), encoding="utf-8")
-            with patch("swe_qa_eval._download_dataset_path", return_value=source), patch(
-                "swe_qa_eval._fetch_pinned_repository_manifest", side_effect=AssertionError("must use cache")
-            ), patch("swe_qa_eval._fetch_pinned_judge_prompt", side_effect=AssertionError("must use cache")):
+            with patch("experiments.swe_qa_pro.prepare._download_dataset_path", return_value=source), patch(
+                "experiments.swe_qa_pro.prepare._fetch_pinned_repository_manifest", side_effect=AssertionError("must use cache")
+            ), patch("experiments.swe_qa_pro.prepare._fetch_pinned_judge_prompt", side_effect=AssertionError("must use cache")):
                 manifest = prepare_benchmark(output, download_repositories=False)
 
         self.assertEqual(manifest["snapshots"][0]["status"], "missing")

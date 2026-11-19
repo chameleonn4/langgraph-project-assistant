@@ -1,3 +1,4 @@
+# 文件用途：验证代码分块、FTS5/BM25 检索及资料证据边界。
 from __future__ import annotations
 
 import ast
@@ -9,7 +10,7 @@ from contextlib import chdir
 from pathlib import Path
 from unittest.mock import patch
 
-from project_docs import build_project_docs_server
+from project_docs import DEFAULT_EVIDENCE_TOKENS_PER_TOOL_CALL, build_project_docs_server, tuned_project_docs_server
 from repo_search import (
     BaselineRepositorySearch,
     EvidenceChunk,
@@ -22,6 +23,31 @@ from repo_search import (
 
 
 class RepositorySearchTests(unittest.TestCase):
+    def test_production_tools_use_fts_evidence_and_bound_each_reply(self):
+        async def scenario(root, dynamic):
+            with tuned_project_docs_server(root, dynamic=dynamic, token_counter=len) as server:
+                search = await server.call_tool("search_project_docs", {"query": "needle"})
+                read = await server.call_tool("read_project_doc", {"doc_id": "README.md"})
+                extra = await server.call_tool("search_project_docs", {"query": "outsideallowlist"})
+                return tuple("\n".join(item.text for item in result.content if hasattr(item, "text"))
+                             for result in (search, read, extra))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "README.md").write_text("needle " * 2_000, encoding="utf-8")
+            (root / "extra.py").write_text("outsideallowlist = True", encoding="utf-8")
+            (root / ".env").write_text("outsideallowlist secretvalue", encoding="utf-8")
+            for dynamic in (False, True):
+                with self.subTest(dynamic=dynamic):
+                    search, read, extra = asyncio.run(scenario(root, dynamic))
+                    self.assertIn("[EVIDENCE id=", search)
+                    self.assertIn("[TRUNCATED]", search)
+                    self.assertIn("[TRUNCATED]", read)
+                    self.assertLessEqual(len(search), DEFAULT_EVIDENCE_TOKENS_PER_TOOL_CALL)
+                    self.assertLessEqual(len(read), DEFAULT_EVIDENCE_TOKENS_PER_TOOL_CALL)
+                    self.assertEqual("extra.py" in extra, dynamic)
+                    self.assertNotIn("secretvalue", extra)
+
     def test_unbounded_evidence_keeps_large_file_and_long_search_line_intact(self):
         async def scenario(root: Path, index):
             events = []
