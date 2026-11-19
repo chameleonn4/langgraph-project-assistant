@@ -1,3 +1,4 @@
+# 文件用途：运行完整的 LangGraph 助手，包括模型、项目工具、本地记忆和命令行。
 """LangGraph learning assistant with native MCP tool calling and local memory."""
 
 from __future__ import annotations
@@ -8,6 +9,7 @@ import json
 import os
 import re
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Annotated, Any, Awaitable, Callable, Literal, TypedDict
 
@@ -24,7 +26,7 @@ from langgraph.runtime import Runtime
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 
 from memory import LocalEmbeddingModel, LongTermMemoryStore
-from project_docs import build_project_docs_server
+from project_docs import tuned_project_docs_server
 from request_budget import RequestBudget
 
 MAX_RETRIEVAL_ROUNDS = 4
@@ -77,7 +79,7 @@ def project_path(path: str | Path) -> Path:
 
 
 def create_llm(*, model_override: str | None = None, temperature: float | None = None,
-               http_async_client: Any = None) -> ChatOpenAI:
+               http_async_client: Any = None, timeout: float = 60.0) -> ChatOpenAI:
     """Create the LangChain OpenAI-compatible model from the local environment."""
 
     load_dotenv(Path(__file__).with_name(".env"), override=False)
@@ -96,7 +98,7 @@ def create_llm(*, model_override: str | None = None, temperature: float | None =
         api_key=api_key,
         base_url=base_url.rstrip("/"),
         model=model,
-        timeout=60.0,
+        timeout=timeout,
         max_retries=0,
         temperature=temperature,
         http_async_client=http_async_client,
@@ -668,7 +670,9 @@ async def _run_cli(args: argparse.Namespace) -> int:
             if min(summary_trigger, summary_recent, max_history) < 1:
                 raise ValueError("摘要阈值及历史消息上限必须是正整数。")
             async with AsyncSqliteSaver.from_conn_string(str(checkpoint_path)) as checkpointer:
-                async with MCPAdapter(build_project_docs_server()) as adapter:
+                async with AsyncExitStack() as stack:
+                    server = stack.enter_context(tuned_project_docs_server(token_counter=llm.get_num_tokens))
+                    adapter = await stack.enter_async_context(MCPAdapter(server))
                     tools = await adapter.list_tools()
                     graph = build_graph(
                         llm,
