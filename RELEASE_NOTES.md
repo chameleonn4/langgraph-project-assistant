@@ -17,3 +17,27 @@
 ## 发布范围
 
 版本号以 Git tag `v0.2.0` 为准。草稿 Release 指向本次发布提交；发布和推送标签仍需人工审核后完成。
+
+---
+
+# v0.3.0（候选草案；尚未发布）
+
+建议用于下一次版本发布。本节为本地发布准备记录，不代表已创建 tag 或 GitHub Release。
+
+## 主要变化
+
+- 将 SWE-QA-Pro 实验模块集中到 `experiments/swe_qa_pro/`，并按助手、共用模块和实验分组整理测试；为 Python 文件添加中文用途说明。
+- 新增 VLM 代码分块和本地 Qwen 检索实验，提供 dense 与 hybrid 两种候选召回及本地 reranker；保留基线和 FTS5/BM25 对照策略。
+- CLI 和 Web 的项目资料检索使用 FTS5/BM25，并为每次工具调用设置 4,000 token 证据预算。
+- 为本地模型补充直接 Python 依赖，并记录普通 Embedding 与需要 NVIDIA CUDA 的本地 SWE-QA-Pro 流程。
+- 修正重构后 CLI MCP 固定资料白名单中的测试文件路径。
+- 更新模块用途、实验策略、命令行入口与重构后的测试说明。
+
+## 本地验证
+
+- Python 离线测试：165 项通过；Python 语法编译、`pip check` 和最小 StateGraph 示例通过。
+- 前端测试：2 项通过；TypeScript 检查与 Vite 生产构建通过。生产构建显示大文件分块提醒。
+- SWE-QA-Pro：52 题开发集、208 题留出集、26 个固定版本源码快照及 26 份本地 RAG 索引均存在且可校验；baseline、FTS5/BM25、Qwen dense 和 hybrid 检索冒烟测试均返回证据。
+- 真实模型验证：助手连接检查成功；对同一道已准备的 SWE-QA-Pro 题分别运行 baseline、FTS5/BM25、Qwen dense 和 Qwen hybrid，4 种策略均成功生成答案且引用 ID 校验通过。每种策略只验证 1 题，本次未运行完整 52 题开发集或 208 题留出集。
+
+从空缓存重新下载数据集、源码和本地模型未在这轮发布审计中执行；正式发布前应在干净环境按 README 完成安装检查。
