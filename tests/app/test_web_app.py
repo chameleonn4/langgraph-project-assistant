@@ -1,10 +1,9 @@
-# 文件用途：验证 Web API 的账户、工作区、会话隔离和流式运行。
-"""Behavior tests for web authentication, thread ownership, and graph streaming."""
+# 文件用途：验证 Web API 的本地访问、工作区、会话和流式运行。
+"""Behavior tests for local-only access, workspaces, and graph streaming."""
 
 from __future__ import annotations
 
 import tempfile
-import sqlite3
 import unittest
 import asyncio
 from contextlib import asynccontextmanager
@@ -18,7 +17,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 
-from web_app import Registry, _repeat_message_checkpoint, create_app
+from web_app import _repeat_message_checkpoint, create_app
 
 
 class FakeGraph:
@@ -107,47 +106,24 @@ class WebAppTests(unittest.TestCase):
             runtime_factory=runtime_factory,
             directory_picker=lambda: next(self.picked_paths, None),
         )
-        self.client = TestClient(self.app)
+        self.client = self.local_client(self.app)
         self.client.__enter__()
+
+    @staticmethod
+    def local_client(app):
+        return TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))
+
+    def open_project(self):
+        response = self.client.post("/api/workspaces/select")
+        self.assertEqual(response.status_code, 201, response.text)
+        return response.json()
 
     def tearDown(self):
         self.client.close()
         self.temp_dir.cleanup()
 
-    def register(self, client, email):
-        return client.post(
-            "/api/auth/register",
-            json={"email": email, "password": "StudySafe!2026"},
-        )
-
-    def test_users_only_list_and_open_their_own_threads(self):
-        alice = self.register(self.client, "alice@example.com")
-        self.assertEqual(alice.status_code, 201, alice.text)
-        alice_thread = self.client.post("/api/threads", json={"title": "Alice"}).json()
-
-        self.client.post("/api/auth/logout")
-        bob = self.register(self.client, "bob@example.com")
-        self.assertEqual(bob.status_code, 201, bob.text)
-        bob_thread = self.client.post("/api/threads", json={"title": "Bob"}).json()
-        self.assertEqual(self.client.get("/api/threads").json()[0]["id"], bob_thread["id"])
-
-        self.client.post("/api/auth/logout")
-        self.client.post(
-            "/api/auth/login",
-            json={"email": "alice@example.com", "password": "StudySafe!2026"},
-        )
-        self.assertEqual(self.client.get("/api/threads").json()[0]["id"], alice_thread["id"])
-        self.assertEqual(self.client.get(f"/api/threads/{bob_thread['id']}").status_code, 404)
-        self.assertEqual(
-            self.client.post(
-                f"/api/threads/{bob_thread['id']}/runs",
-                json={"message": "读取其他用户的会话"},
-            ).status_code,
-            404,
-        )
-
-    def test_stream_uses_authenticated_user_context_and_persists_visible_history(self):
-        self.assertEqual(self.register(self.client, "alice@example.com").status_code, 201)
+    def test_stream_uses_stable_local_profile_and_persists_visible_history(self):
+        self.open_project()
         thread = self.client.post("/api/threads", json={"title": "新会话"}).json()
         response = self.client.post(
             f"/api/threads/{thread['id']}/runs",
@@ -159,13 +135,18 @@ class WebAppTests(unittest.TestCase):
         self.assertIn('"answer":"来自 ', response.text)
         self.assertIn("event: done", response.text)
         self.assertEqual(self.graph.contexts[0]["thread_id"], thread["id"])
-        me = self.client.get("/api/auth/me").json()
-        self.assertEqual(self.graph.contexts[0]["user_id"], me["id"])
-        history = self.client.get(f"/api/threads/{thread['id']}").json()
-        self.assertEqual(history["messages"][-1], {"role": "assistant", "content": "来自 " + me["id"] + " 的回答"})
+        local_id = self.graph.contexts[0]["user_id"]
+        self.assertTrue(local_id)
+        with self.local_client(self.app) as reopened:
+            self.assertEqual(reopened.get("/api/workspaces").json()["active_workspace_id"], thread["workspace_id"])
+            history = reopened.get(f"/api/threads/{thread['id']}").json()
+            self.assertEqual(history["messages"][-1], {"role": "assistant", "content": f"来自 {local_id} 的回答"})
+            continued = reopened.post(f"/api/threads/{thread['id']}/runs", json={"message": "继续"})
+            self.assertIn("event: done", continued.text)
+        self.assertEqual(self.graph.contexts[-1]["user_id"], local_id)
 
     def test_repeat_run_branches_before_selected_prompt_and_discards_later_turns(self):
-        self.assertEqual(self.register(self.client, "repeat@example.com").status_code, 201)
+        self.open_project()
         thread = self.client.post("/api/threads", json={"title": "重跑测试"}).json()
         thread_id = thread["id"]
         prefix = [HumanMessage("第一问"), AIMessage("第一问的回答")]
@@ -196,12 +177,12 @@ class WebAppTests(unittest.TestCase):
                 {"role": "user", "content": "第一问"},
                 {"role": "assistant", "content": "第一问的回答"},
                 {"role": "user", "content": "重复这次提问"},
-                {"role": "assistant", "content": "来自 " + self.client.get("/api/auth/me").json()["id"] + " 的回答"},
+                {"role": "assistant", "content": f"来自 {self.graph.contexts[-1]['user_id']} 的回答"},
             ],
         )
 
     def test_repeat_run_rejects_stale_message_content(self):
-        self.assertEqual(self.register(self.client, "repeat-stale@example.com").status_code, 201)
+        self.open_project()
         thread = self.client.post("/api/threads", json={"title": "重跑内容校验"}).json()
         thread_id = thread["id"]
         messages = [HumanMessage("当前提问"), AIMessage("回答")]
@@ -261,7 +242,7 @@ class WebAppTests(unittest.TestCase):
         asyncio.run(exercise())
 
     def test_repeat_run_rejects_assistant_message_index_without_running_graph(self):
-        self.assertEqual(self.register(self.client, "repeat-invalid@example.com").status_code, 201)
+        self.open_project()
         thread = self.client.post("/api/threads", json={"title": "重跑索引校验"}).json()
         thread_id = thread["id"]
         messages = [HumanMessage("问题"), AIMessage("回答")]
@@ -281,7 +262,7 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(self.graph.run_calls, [])
 
     def test_deleting_a_thread_removes_its_checkpoint_and_registry_record(self):
-        self.assertEqual(self.register(self.client, "delete-thread@example.com").status_code, 201)
+        self.open_project()
         thread = self.client.post("/api/threads", json={"title": "待删除会话"}).json()
 
         response = self.client.delete(f"/api/threads/{thread['id']}")
@@ -291,7 +272,6 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"/api/threads/{thread['id']}").status_code, 404)
 
     def test_workspace_selection_uses_native_picker_and_binds_new_threads(self):
-        self.assertEqual(self.register(self.client, "picker@example.com").status_code, 201)
         response = self.client.post(
             "/api/workspaces/select",
             json={"path": "C:/must-not-be-trusted"},
@@ -322,39 +302,17 @@ class WebAppTests(unittest.TestCase):
         history = self.client.get(f"/api/threads/{thread['id']}").json()
         self.assertEqual(history["workspace_id"], workspace_a["workspace_id"])
 
-    def test_workspaces_cannot_be_activated_or_deleted_by_another_user(self):
-        self.assertEqual(self.register(self.client, "owner@example.com").status_code, 201)
-        self.picked_paths = iter([self.same_name_a])
-        owned = self.client.post("/api/workspaces/select").json()
-        self.client.post("/api/auth/logout")
-        self.assertEqual(self.register(self.client, "other@example.com").status_code, 201)
-        self.picked_paths = iter([self.same_name_b])
-        other = self.client.post("/api/workspaces/select").json()
-        self.assertEqual(other["display_name"], owned["display_name"])
-        self.assertNotEqual(other["workspace_id"], owned["workspace_id"])
-        visible_ids = {
-            item["workspace_id"] for item in self.client.get("/api/workspaces").json()["items"]
-        }
-        self.assertNotIn(owned["workspace_id"], visible_ids)
-        self.assertIn(other["workspace_id"], visible_ids)
-        self.assertEqual(
-            self.client.post(
-                "/api/threads",
-                json={"title": "伪造项目", "workspace_id": owned["workspace_id"]},
-            ).status_code,
-            404,
-        )
-        self.assertEqual(
-            self.client.put(f"/api/workspaces/{owned['workspace_id']}/active").status_code,
-            404,
-        )
-        self.assertEqual(
-            self.client.delete(f"/api/workspaces/{owned['workspace_id']}").status_code,
-            404,
-        )
+    def test_same_name_workspaces_stay_distinct_by_path(self):
+        self.picked_paths = iter([self.same_name_a, self.same_name_b, self.same_name_a])
+        first = self.open_project()
+        second = self.open_project()
+        reopened = self.open_project()
+        self.assertEqual(first["display_name"], second["display_name"])
+        self.assertNotEqual(first["workspace_id"], second["workspace_id"])
+        self.assertEqual(reopened["workspace_id"], first["workspace_id"])
+        self.assertEqual(len(self.client.get("/api/workspaces").json()["items"]), 2)
 
     def test_workspace_in_use_cannot_be_deleted_and_directory_is_revalidated(self):
-        self.assertEqual(self.register(self.client, "lifecycle@example.com").status_code, 201)
         workspace = self.client.post("/api/workspaces/select").json()
         thread = self.client.post("/api/threads", json={"title": "固定项目"}).json()
         self.assertEqual(
@@ -370,9 +328,8 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(run.status_code, 409)
 
     def test_deleting_an_unused_active_workspace_selects_the_previous_project(self):
-        self.assertEqual(self.register(self.client, "cleanup@example.com").status_code, 201)
-        first = self.client.get("/api/workspaces").json()["active_workspace_id"]
-        self.picked_paths = iter([self.project_a])
+        first = self.open_project()["workspace_id"]
+        self.picked_paths = iter([self.project_b])
         second = self.client.post("/api/workspaces/select").json()
         self.assertEqual(second["thread_count"], 0)
         self.assertEqual(
@@ -381,58 +338,39 @@ class WebAppTests(unittest.TestCase):
         )
         state = self.client.get("/api/workspaces").json()
         self.assertEqual(state["active_workspace_id"], first)
+        activated = self.client.put(f"/api/workspaces/{first}/active")
+        self.assertEqual(activated.status_code, 200, activated.text)
+        self.assertEqual(activated.json()["workspace_id"], first)
+        self.assertEqual(self.client.put("/api/workspaces/unknown/active").status_code, 404)
+        self.assertEqual(self.client.delete(f"/api/workspaces/{first}").status_code, 204)
+        self.assertEqual(self.client.get("/api/workspaces").json(), {"items": [], "active_workspace_id": None})
 
-    def test_existing_web_threads_receive_a_default_workspace_during_migration(self):
-        database = Path(self.temp_dir.name) / "legacy.sqlite"
-        connection = sqlite3.connect(database)
-        try:
-            connection.executescript(
-                "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL, password_hash TEXT NOT NULL, created_at TEXT NOT NULL);"
-                "CREATE TABLE threads (id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
-                "INSERT INTO users VALUES ('legacy-user', 'legacy@example.com', 'hash', 'now');"
-                "INSERT INTO threads VALUES ('legacy-thread', 'legacy-user', '旧会话', 'now', 'now');"
-            )
-        finally:
-            connection.close()
-        registry = Registry(database, Path(self.temp_dir.name))
-        migrated = registry.get_thread("legacy-thread", "legacy-user")
-        self.assertIsNotNone(migrated)
-        self.assertTrue(migrated["workspace_id"])
-        self.assertEqual(migrated["workspace_name"], Path(self.temp_dir.name).name)
-
-    def test_native_picker_api_rejects_non_local_hosts_before_opening_a_dialog(self):
-        @asynccontextmanager
-        async def runtime_factory():
-            yield {"graph": self.graph}
-
-        app = create_app(
-            data_dir=Path(self.temp_dir.name) / "local-only",
-            runtime_factory=runtime_factory,
-        )
-        with TestClient(app) as client:
-            response = client.post(
-                "/api/workspaces/select",
-                headers={"host": "untrusted.example"},
-                json={"path": str(self.project_a)},
-            )
+    def test_local_api_rejects_non_loopback_host_client_and_origin(self):
+        with TestClient(self.app, base_url="http://127.0.0.1:8000", client=("192.0.2.1", 50000)) as remote:
+            self.assertEqual(remote.get("/api/workspaces").status_code, 403)
+        self.assertEqual(self.client.get("/api/threads", headers={"host": "untrusted.example"}).status_code, 403)
+        response = self.client.post("/api/workspaces/select", headers={"origin": "https://untrusted.example"})
         self.assertEqual(response.status_code, 403)
-        self.assertIn("本机", response.json()["detail"])
+        response = self.client.post("/api/workspaces/select", headers={"origin": "http://127.0.0.1:8000"})
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()["display_name"], "project-a")
 
-    def test_authentication_is_required_for_thread_routes(self):
-        self.assertEqual(self.client.get("/api/threads").status_code, 401)
-        self.assertEqual(
-            self.client.post("/api/threads", json={"title": "untrusted"}).status_code,
-            401,
-        )
+    def test_fresh_workbench_opens_without_credentials_and_prompts_for_project(self):
+        workspaces = self.client.get("/api/workspaces")
+        self.assertEqual(workspaces.status_code, 200, workspaces.text)
+        self.assertEqual(workspaces.json(), {"items": [], "active_workspace_id": None})
+        self.assertEqual(self.client.get("/api/threads").json(), [])
+        self.assertEqual(self.client.post("/api/threads", json={}).status_code, 409)
 
-    def test_registration_rejects_invalid_email_and_short_password(self):
-        invalid_email = self.register(self.client, "not-an-email")
-        short_password = self.client.post(
-            "/api/auth/register",
-            json={"email": "valid@example.com", "password": "short"},
-        )
-        self.assertEqual(invalid_email.status_code, 422)
-        self.assertEqual(short_password.status_code, 422)
+        selected = self.client.post("/api/workspaces/select")
+        self.assertEqual(selected.status_code, 201, selected.text)
+        created = self.client.post("/api/threads", json={"title": "本地对话"})
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(created.json()["workspace_id"], selected.json()["workspace_id"])
+        self.assertFalse(self.client.cookies)
+        self.assertEqual(self.client.get("/api/auth/me").status_code, 404)
+        self.assertIn(self.client.post("/api/auth/login", json={}).status_code, (404, 405))
+
 
 
 if __name__ == "__main__":

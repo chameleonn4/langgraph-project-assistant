@@ -1,6 +1,6 @@
 # Project guide
 
-A Chinese-language learning project for LangGraph and MCP with a local authenticated Web workbench. Use Python 3.13; `.python-version` records the intended runtime. The full assistant is `llm_demo.py`; `main.py` remains a tiny one-node StateGraph example. `web_app.py` serves the API and the built React frontend.
+A Chinese-language learning project for LangGraph and MCP with a single-user local Web workbench. Use Python 3.13; `.python-version` records the intended runtime. The full assistant is `llm_demo.py`; `main.py` remains a tiny one-node StateGraph example. `web_app.py` serves the API and the built React frontend.
 
 ## Current architecture
 
@@ -28,14 +28,14 @@ The CLI connects the in-process FastMCP server through `langchain.mcp.MCPAdapter
 - `llm_demo.py`: full assistant model, graph, async CLI and state updates.
 - `project_docs.py`: local read-only MCP server and file-access boundary.
 - `memory.py`: local embedding wrapper and long-term memory store.
-- `web_app.py`: local FastAPI service, accounts, workspaces, threads and streaming runs.
+- `web_app.py`: local FastAPI service, workspaces, threads and streaming runs.
 - `repo_search.py` and `request_budget.py`: shared repository search and model-request budgeting used by the assistant and SWE-QA-Pro experiments.
 - `experiments/swe_qa_pro/prepare.py`: pinned benchmark question, source-snapshot and judge-prompt preparation.
 - `experiments/swe_qa_pro/runner.py`: benchmark generation, judging and paired comparison. `both` runs only `baseline` and `fts5_bm25`; local retrieval strategies are selected separately.
 - `experiments/swe_qa_pro/local_rag.py`: VLM code chunking, local Qwen index preparation, dense/hybrid retrieval and reranking.
 - `experiments/swe_qa_pro/io.py`, `retry.py` and `trace.py`: benchmark JSONL validation, model retry and request diagnostics.
 - `frontend/`: React / TypeScript / Vite UI; Node.js 24 LTS and npm.
-- `tests/app/`: offline assistant graph, MCP, checkpoint, API and account tests.
+- `tests/app/`: offline assistant graph, MCP, checkpoint, and local API tests.
 - `tests/shared/`: shared repository search and request-budget tests.
 - `tests/swe_qa_pro/`: benchmark preparation, run, RAG, JSONL, retry and trace tests.
 - `README.md`: setup, graph diagram, tool contract, state explanation and learning points.
@@ -52,6 +52,6 @@ python -m compileall -q main.py llm_demo.py memory.py project_docs.py repo_searc
 python -m pip check
 ```
 
-From `frontend/`, run `npm ci`, `npm test`, and `npm run build`. Build before starting the backend to enable the Web UI. Web workspace tools bind to each authenticated user's selected canonical root; the CLI retains the fixed `ALLOWED_DOCS` allowlist. Web memory is scoped by `(user_id, workspace_id)`.
+From `frontend/`, run `npm ci`, `npm test`, and `npm run build`. Build before starting the backend to enable the Web UI. Web workspace tools bind to the selected canonical root; the CLI retains the fixed `ALLOWED_DOCS` allowlist. Web memory uses a fixed local user ID and is scoped by workspace.
 
 Tests should use a fake chat model, temporary SQLite databases and fake embedding vectors. They must not require a gateway key, network calls, or a model download. Also validate the graph's ordinary direct-answer path, tool loop limit, MCP path allowlist, and persistence across graph instances.
