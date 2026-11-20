@@ -10,14 +10,12 @@ import {
   ChevronRight,
   CircleHelp,
   Clock3,
-  Command,
   FileSearch,
   FolderGit2,
   FolderPlus,
   GitBranch,
   Layers3,
   LoaderCircle,
-  LogOut,
   Menu,
   MessageSquareText,
   MoreHorizontal,
@@ -29,12 +27,12 @@ import {
   Sparkles,
   SquarePen,
   Trash2,
+  UserRound,
   X,
 } from "lucide-react";
-import { api, Message, RunEvent, Thread, ThreadDetail, ToolResult, User, Workspace, WorkspaceList, streamRun } from "./api";
+import { api, Message, RunEvent, Thread, ThreadDetail, ToolResult, Workspace, WorkspaceList, streamRun } from "./api";
 import MarkdownContent from "./MarkdownContent";
 
-type AuthMode = "login" | "register";
 type TraceEvent = { node: string; payload: RunEvent };
 
 const nodeTitles: Record<string, string> = {
@@ -70,13 +68,8 @@ function shortTime(value: string) {
 }
 
 function App() {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [authMode, setAuthMode] = useState<AuthMode>("login");
-  const [authError, setAuthError] = useState("");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [authBusy, setAuthBusy] = useState(false);
+  const [workspaceLoading, setWorkspaceLoading] = useState(true);
+  const [workspaceError, setWorkspaceError] = useState("");
   const [threads, setThreads] = useState<Thread[]>([]);
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
@@ -107,26 +100,23 @@ function App() {
     setActiveWorkspaceId(result.active_workspace_id);
   }, []);
 
-  useEffect(() => {
-    let alive = true;
-    Promise.all([
-      api<User>("/auth/me").catch(() => null),
-      fetch("/api/health").then((response) => (response.ok ? response.json() : null)).catch(() => null),
-    ]).then(([account, status]) => {
-      if (!alive) return;
-      setUser(account as User | null);
-      setHealth((status as { status?: string } | null)?.status === "ready" ? "ready" : "offline");
-      setAuthReady(true);
-    });
-    return () => {
-      alive = false;
-    };
-  }, []);
+  const loadWorkbench = useCallback(async () => {
+    setWorkspaceLoading(true);
+    setWorkspaceError("");
+    try {
+      await Promise.all([refreshThreads(), refreshWorkspaces(), api<{ status: string }>("/health")]);
+      setHealth("ready");
+    } catch (error) {
+      setHealth("offline");
+      setWorkspaceError(error instanceof Error ? error.message : "无法连接本地服务。");
+    } finally {
+      setWorkspaceLoading(false);
+    }
+  }, [refreshThreads, refreshWorkspaces]);
 
   useEffect(() => {
-    if (!user) return;
-    Promise.all([refreshThreads(), refreshWorkspaces()]).catch((error: Error) => setNotice(error.message));
-  }, [user, refreshThreads, refreshWorkspaces]);
+    void loadWorkbench();
+  }, [loadWorkbench]);
 
   useEffect(() => {
     if (!activeId || busy) return;
@@ -182,36 +172,6 @@ function App() {
     const query = searchTerm.trim().toLowerCase();
     return query ? threads.filter((thread) => thread.title.toLowerCase().includes(query)) : threads;
   }, [threads, searchTerm]);
-
-  async function submitAuth(event: FormEvent) {
-    event.preventDefault();
-    setAuthError("");
-    setAuthBusy(true);
-    try {
-      const account = await api<User>(`/auth/${authMode === "register" ? "register" : "login"}`, {
-        method: "POST",
-        body: JSON.stringify({ email, password }),
-      });
-      setUser(account);
-      setPassword("");
-    } catch (error) {
-      setAuthError(error instanceof Error ? error.message : "暂时无法登录。");
-    } finally {
-      setAuthBusy(false);
-    }
-  }
-
-  async function signOut() {
-    await api<void>("/auth/logout", { method: "POST" }).catch(() => undefined);
-    setUser(null);
-    setThreads([]);
-    setWorkspaces([]);
-    setActiveWorkspaceId(null);
-    setActiveId(null);
-    setMessages([]);
-    setTrace([]);
-    setRunInfo(null);
-  }
 
   async function newThread() {
     if (!activeWorkspaceId) {
@@ -446,66 +406,8 @@ function App() {
     }
   }
 
-  if (!authReady) {
-    return <div className="boot-screen"><div className="brand-mark"><GitBranch size={20} /></div><LoaderCircle className="spin" size={18} /> 正在连接工作台</div>;
-  }
-
-  if (!user) {
-    return (
-      <main className="auth-page">
-        <div className="auth-orbit auth-orbit-one" />
-        <div className="auth-orbit auth-orbit-two" />
-        <div className="auth-topline"><Brand /><span className="local-pill"><span /> 本地工作区</span></div>
-        <section className="auth-layout">
-          <div className="auth-story">
-            <div className="eyebrow"><span className="eyebrow-line" /> LANGGRAPH · OBSERVABILITY</div>
-            <h1>让每一次<br /><em>思考路径</em>都清晰可见。</h1>
-            <p>一个为学习和实践打造的可视化工作台。让对话、工具、证据和记忆，在同一张画布上自然发生。</p>
-            <div className="auth-feature-list">
-              <div><span className="feature-icon"><Activity size={15} /></span><span><b>看见图的每一步</b><small>跟踪节点更新与工具调用</small></span></div>
-              <div><span className="feature-icon"><ShieldCheck size={15} /></span><span><b>会话归属清晰</b><small>用户与对话彼此隔离</small></span></div>
-              <div><span className="feature-icon"><Layers3 size={15} /></span><span><b>本地数据工作流</b><small>Checkpoint 与记忆各有边界</small></span></div>
-            </div>
-            <div className="auth-graph-preview" aria-hidden="true">
-              <div className="preview-node preview-node-done"><Check size={12} /> prepare_turn</div>
-              <span className="preview-edge" />
-              <div className="preview-node preview-node-live"><span className="pulse-dot" /> analyze</div>
-              <span className="preview-edge" />
-              <div className="preview-node preview-node-muted">execute_tools</div>
-            </div>
-          </div>
-          <form className="auth-card" onSubmit={submitAuth}>
-            <div className="auth-card-icon"><Command size={19} /></div>
-            <div className="auth-card-heading">
-              <div className="section-kicker">YOUR PRIVATE WORKSPACE</div>
-              <h2>{authMode === "register" ? "创建你的工作区" : "欢迎回来"}</h2>
-              <p>{authMode === "register" ? "注册后，你的会话与长期记忆将独立保存。" : "登录后继续探索你的 LangGraph 会话。"}</p>
-            </div>
-            <label className="field-label" htmlFor="email">邮箱地址</label>
-            <div className="input-wrap"><input id="email" type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@example.com" autoComplete="email" required /></div>
-            <label className="field-label" htmlFor="password">密码</label>
-            <div className="input-wrap"><input id="password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="至少 10 位字符" autoComplete={authMode === "register" ? "new-password" : "current-password"} minLength={10} required /></div>
-            {authError && <div className="form-error"><CircleHelp size={15} />{authError}</div>}
-            <button className="auth-submit" type="submit" disabled={authBusy}>
-              {authBusy ? <LoaderCircle className="spin" size={17} /> : authMode === "register" ? <Sparkles size={16} /> : <ArrowUp size={16} />}
-              {authBusy ? "请稍候" : authMode === "register" ? "创建账户" : "进入工作台"}
-              {!authBusy && <ChevronRight size={16} className="button-arrow" />}
-            </button>
-            <div className="auth-switch">
-              {authMode === "login" ? "还没有账户？" : "已经有账户？"}
-              <button type="button" onClick={() => { setAuthMode(authMode === "login" ? "register" : "login"); setAuthError(""); }}>
-                {authMode === "login" ? "创建一个" : "返回登录"}
-              </button>
-            </div>
-            <div className="auth-card-footer"><ShieldCheck size={14} /> 密码使用 Argon2 安全哈希保存</div>
-          </form>
-        </section>
-        <footer className="auth-footer"><span>GRAPH STUDIO · LOCAL LEARNING ENVIRONMENT</span><span>BUILT FOR CURIOUS MINDS <Sparkles size={12} /></span></footer>
-      </main>
-    );
-  }
-
   const activeThread = threads.find((thread) => thread.id === activeId);
+  const hasProject = !!(activeId || activeWorkspaceId);
   const currentWorkspace = workspaces.find((workspace) => workspace.workspace_id === activeWorkspaceId) || null;
   const eventSteps = trace.map((item) => item.node).filter(Boolean);
   const evidence: ToolResult[] = runInfo?.tool_results || [];
@@ -538,7 +440,7 @@ function App() {
               <button className="project-delete" onClick={() => void removeWorkspace(workspace)} disabled={busy || workspace.thread_count > 0} title={workspace.thread_count ? "先删除关联会话" : "移除项目"} aria-label={`移除项目 ${workspace.display_name}`}><Trash2 size={12} /></button>
             </div>
           ))}
-          {!workspaces.length && <div className="project-list-empty">登录后选择目录，项目会出现在这里。</div>}
+          {!workspaces.length && <div className="project-list-empty">选择一个本地目录，项目会出现在这里。</div>}
         </div>
         <div className="nav-label-row"><span>你的空间</span><MoreHorizontal size={16} /></div>
         <button className="nav-item nav-item-active"><MessageSquareText size={16} /><span>所有会话</span><span className="nav-count">{threads.length}</span></button>
@@ -555,11 +457,6 @@ function App() {
         </div>
         <div className="sidebar-spacer" />
         <div className="sidebar-guide"><div className="guide-icon"><CircleHelp size={16} /></div><div><b>探索 LangGraph</b><span>从一次可观察的运行开始</span></div><ChevronRight size={14} /></div>
-        <div className="sidebar-bottom">
-          <div className="user-avatar">{user.email[0]?.toUpperCase() || "U"}</div>
-          <div className="user-copy"><b>{user.email.split("@")[0]}</b><span>{user.email}</span></div>
-          <button className="icon-button logout-button" onClick={() => void signOut()} title="退出登录"><LogOut size={16} /></button>
-        </div>
       </aside>
 
       <main className="main-area">
@@ -574,11 +471,26 @@ function App() {
               <div><div className="conversation-eyebrow"><span /> CONVERSATION</div><h1>{activeThread?.title || "开始一场新对话"}</h1><div className="conversation-project"><FolderGit2 size={12} /><span>当前项目</span><b>{activeThread?.workspace_name || currentWorkspace?.display_name || "未选择"}</b></div></div>
               <div className="conversation-heading-actions">
                 {activeThread && <button className="quiet-button quiet-button-danger" onClick={() => void deleteThread(activeThread)} disabled={busy}><Trash2 size={14} /><span>删除会话</span></button>}
-                <button className="quiet-button" onClick={() => void newThread()} disabled={busy}><SquarePen size={15} /><span>新会话</span></button>
+                <button className="quiet-button" onClick={() => void newThread()} disabled={busy || !activeWorkspaceId}><SquarePen size={15} /><span>新会话</span></button>
               </div>
             </div>
             <div className="transcript" ref={transcriptRef}>
-              {loadingHistory ? <div className="history-loading"><LoaderCircle className="spin" size={18} /> 正在恢复会话…</div> : messages.length === 0 ? (
+              {workspaceLoading ? (
+                <div className="history-loading"><LoaderCircle className="spin" size={18} /> 正在连接工作台…</div>
+              ) : workspaceError ? (
+                <div className="empty-state">
+                  <h2>无法打开本地工作台</h2>
+                  <p role="alert">{workspaceError}</p>
+                  <button className="quiet-button empty-action" onClick={() => void loadWorkbench()}><RotateCcw size={15} />重试连接</button>
+                </div>
+              ) : !hasProject ? (
+                <div className="empty-state">
+                  <div className="empty-mark"><FolderGit2 size={27} strokeWidth={1.6} /></div>
+                  <h2>选择一个项目，开始学习</h2>
+                  <p>打开一个本地项目目录，就可以围绕它的代码提问。</p>
+                  <button className="quiet-button empty-action" onClick={() => void addWorkspace()}><FolderPlus size={15} />选择项目目录</button>
+                </div>
+              ) : loadingHistory ? <div className="history-loading"><LoaderCircle className="spin" size={18} /> 正在恢复会话…</div> : messages.length === 0 ? (
                 <div className="empty-state">
                   <div className="empty-mark"><GitBranch size={27} strokeWidth={1.6} /><span className="empty-mark-spark"><Sparkles size={12} /></span></div>
                   <div className="empty-kicker">A THOUGHTFUL SPACE TO BUILD</div>
@@ -589,7 +501,7 @@ function App() {
               ) : (
                 <div className="message-list">
                   {messages.map((message, index) => <article className={`message-row ${message.role}`} key={`${index}-${message.role}`}>
-                    <div className={`message-avatar ${message.role}`}>{message.role === "assistant" ? <span className="mini-graph-mark"><i /><i /><i /></span> : user.email[0]?.toUpperCase()}</div>
+                    <div className={`message-avatar ${message.role}`}>{message.role === "assistant" ? <span className="mini-graph-mark"><i /><i /><i /></span> : <UserRound size={15} />}</div>
                     <div className="message-body"><div className="message-meta"><b>{message.role === "assistant" ? "Graph Studio" : "你"}</b><span>{message.role === "assistant" ? "学习助手" : "提问"}</span>{message.role === "assistant" && busy && index === messages.length - 1 && <span className="answer-status"><LoaderCircle className="spin" size={12} /> 正在运行图节点</span>}</div>
                       {message.content ? message.role === "assistant" ? <div className="message-content"><MarkdownContent content={message.content} /></div> : <div className="message-content user-message-content">{message.content}</div> : <div className="thinking-line"><span /><span /><span /> <small>正在沿图执行…</small></div>}
                       {message.role === "user" && <div className="message-actions"><button className="repeat-run-button" onClick={() => void repeatMessage(index, message.content)} disabled={busy || loadingHistory || !activeId}><RotateCcw size={12} /><span>重复本次运行</span></button></div>}
@@ -603,8 +515,8 @@ function App() {
             {showBottom && <button className="jump-bottom" onClick={() => transcriptRef.current?.scrollTo({ top: transcriptRef.current.scrollHeight, behavior: "smooth" })}><ArrowDown size={15} />回到底部</button>}
             <div className="composer-wrap">
               <form className="composer" onSubmit={(event) => void sendMessage(event)}>
-                <textarea ref={inputRef} rows={1} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={onComposerKeyDown} placeholder="向你的 LangGraph 学习助手提问…" disabled={busy} />
-                <div className="composer-bottom"><div className="composer-hints"><span><kbd>↵</kbd> 发送</span><span><kbd>⇧ ↵</kbd> 换行</span><span className="composer-local"><ShieldCheck size={13} /> 本地会话</span></div><button className={`send-button ${input.trim() && !busy ? "send-ready" : ""}`} type="submit" disabled={!input.trim() || busy} aria-label="发送消息">{busy ? <LoaderCircle className="spin" size={16} /> : <Send size={16} />}</button></div>
+                <textarea ref={inputRef} rows={1} value={input} onChange={(event) => setInput(event.target.value)} onKeyDown={onComposerKeyDown} placeholder="向你的 LangGraph 学习助手提问…" disabled={busy || !hasProject || workspaceLoading || !!workspaceError} />
+                <div className="composer-bottom"><div className="composer-hints"><span><kbd>↵</kbd> 发送</span><span><kbd>⇧ ↵</kbd> 换行</span><span className="composer-local"><ShieldCheck size={13} /> 本地会话</span></div><button className={`send-button ${input.trim() && !busy ? "send-ready" : ""}`} type="submit" disabled={!input.trim() || busy || !hasProject || workspaceLoading || !!workspaceError} aria-label="发送消息">{busy ? <LoaderCircle className="spin" size={16} /> : <Send size={16} />}</button></div>
               </form>
               <p className="composer-disclaimer">回答可能不准确。检查右侧检索轨迹与项目证据，让每一步都有据可循。</p>
             </div>
@@ -652,7 +564,7 @@ function App() {
               {summary && <div className="inspector-section summary-section"><div className="inspector-section-heading"><span><BookOpenText size={14} /> 会话摘要</span><ChevronDown size={14} /></div><p>{summary}</p></div>}
               {trace.length > 0 && <div className="activity-section"><div className="inspector-section-heading"><span><Clock3 size={14} /> 本轮活动</span><span className="activity-live">{busy ? "LIVE" : "DONE"}</span></div><div className="activity-list">{trace.map((item, index) => <div className="activity-row" key={`${item.node}-${index}`}><span className="activity-point" /><span>{nodeLabel(item.node)}</span><code>{item.node}</code></div>)}</div></div>}
             </div>
-            <div className="inspector-footer"><div className="footer-shield"><ShieldCheck size={14} /></div><span><b>账户、会话与项目分别隔离</b><small>thread_id 会固定关联 workspace_id</small></span><button className="icon-button" title="查看数据边界"><CircleHelp size={15} /></button></div>
+            <div className="inspector-footer"><div className="footer-shield"><ShieldCheck size={14} /></div><span><b>会话固定关联项目</b><small>thread_id 会固定关联 workspace_id</small></span><button className="icon-button" title="查看数据边界"><CircleHelp size={15} /></button></div>
           </aside>
         </section>
       </main>

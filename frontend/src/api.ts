@@ -1,4 +1,3 @@
-export type User = { id: string; email: string };
 export type Thread = {
   id: string;
   title: string;
@@ -55,7 +54,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(`/api${path}`, {
     ...init,
     headers,
-    credentials: "same-origin",
+    credentials: "omit",
   });
   if (!response.ok) {
     const body = (await response.json().catch(() => ({}))) as { detail?: string };
@@ -73,7 +72,7 @@ export async function streamRun(
 ): Promise<void> {
   const response = await fetch(`/api/threads/${threadId}/runs`, {
     method: "POST",
-    credentials: "same-origin",
+    credentials: "omit",
     headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
     body: JSON.stringify({
       message,
