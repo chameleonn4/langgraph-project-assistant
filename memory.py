@@ -290,6 +290,170 @@ class LongTermMemoryStore:
         scored.sort(key=lambda item: item["score"], reverse=True)
         return scored[: max(1, top_k or self.top_k)]
 
+    @staticmethod
+    def _clean_memory_text(content: str) -> str:
+        text = " ".join(str(content).split()).strip()
+        if not text:
+            raise ValueError("记忆内容不能为空。")
+        if len(text) > 500:
+            raise ValueError("单条长期记忆最长为 500 个字符。")
+        return text
+
+    def list_memories(
+        self,
+        user_id: str,
+        *,
+        workspace_id: str = "legacy",
+    ) -> list[dict[str, Any]]:
+        """列出当前用户和工作区下的有效长期记忆。"""
+
+        with self._db_lock:
+            rows = self.connection.execute(
+                "SELECT id, content, source_thread_id, workspace_id, created_at, updated_at "
+                "FROM long_term_memories "
+                "WHERE user_id = ? AND workspace_id = ? AND active = 1 "
+                "ORDER BY updated_at DESC, id DESC",
+                (user_id, workspace_id),
+            ).fetchall()
+        return [
+            {
+                "id": row[0],
+                "content": row[1],
+                "source_thread_id": row[2],
+                "workspace_id": row[3],
+                "created_at": row[4],
+                "updated_at": row[5],
+            }
+            for row in rows
+        ]
+
+    def add_memory(
+        self,
+        user_id: str,
+        content: str,
+        *,
+        workspace_id: str = "legacy",
+        source_thread_id: str = "manual",
+    ) -> dict[str, Any]:
+        """手动新增一条长期记忆；若与已有记忆高度相似则合并更新。"""
+
+        text = self._clean_memory_text(content)
+        vector = self.embedder.encode([text], is_query=False)[0]
+        with self._db_lock:
+            existing = self._existing(user_id, workspace_id)
+            now = self._now()
+            target_id: int | None = None
+            for memory_id, _, old_vector in existing:
+                if len(old_vector) != len(vector):
+                    continue
+                if float(vector @ old_vector) >= self.dedup_threshold:
+                    target_id = memory_id
+                    break
+            try:
+                if target_id is None:
+                    cursor = self.connection.execute(
+                        "INSERT INTO long_term_memories "
+                        "(user_id, content, embedding, dimension, source_thread_id, workspace_id, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (user_id, text, self._to_blob(vector), len(vector), source_thread_id, workspace_id, now, now),
+                    )
+                    target_id = int(cursor.lastrowid)
+                else:
+                    self.connection.execute(
+                        "UPDATE long_term_memories SET content = ?, embedding = ?, dimension = ?, "
+                        "source_thread_id = ?, updated_at = ? WHERE id = ?",
+                        (text, self._to_blob(vector), len(vector), source_thread_id, now, target_id),
+                    )
+                self.connection.commit()
+                row = self.connection.execute(
+                    "SELECT id, content, source_thread_id, workspace_id, created_at, updated_at "
+                    "FROM long_term_memories WHERE id = ?",
+                    (target_id,),
+                ).fetchone()
+            except Exception:
+                self.connection.rollback()
+                raise
+        return {
+            "id": row[0],
+            "content": row[1],
+            "source_thread_id": row[2],
+            "workspace_id": row[3],
+            "created_at": row[4],
+            "updated_at": row[5],
+        }
+
+    def update_memory(
+        self,
+        user_id: str,
+        memory_id: int,
+        content: str,
+        *,
+        workspace_id: str = "legacy",
+    ) -> dict[str, Any] | None:
+        """纠错编辑指定长期记忆并同步重算向量。"""
+
+        text = self._clean_memory_text(content)
+        with self._db_lock:
+            current = self.connection.execute(
+                "SELECT id FROM long_term_memories "
+                "WHERE id = ? AND user_id = ? AND workspace_id = ? AND active = 1",
+                (memory_id, user_id, workspace_id),
+            ).fetchone()
+            if current is None:
+                return None
+        vector = self.embedder.encode([text], is_query=False)[0]
+        now = self._now()
+        with self._db_lock:
+            try:
+                updated = self.connection.execute(
+                    "UPDATE long_term_memories SET content = ?, embedding = ?, dimension = ?, updated_at = ? "
+                    "WHERE id = ? AND user_id = ? AND workspace_id = ? AND active = 1",
+                    (text, self._to_blob(vector), len(vector), now, memory_id, user_id, workspace_id),
+                )
+                if not updated.rowcount:
+                    self.connection.rollback()
+                    return None
+                self.connection.commit()
+                row = self.connection.execute(
+                    "SELECT id, content, source_thread_id, workspace_id, created_at, updated_at "
+                    "FROM long_term_memories WHERE id = ?",
+                    (memory_id,),
+                ).fetchone()
+            except Exception:
+                self.connection.rollback()
+                raise
+        return {
+            "id": row[0],
+            "content": row[1],
+            "source_thread_id": row[2],
+            "workspace_id": row[3],
+            "created_at": row[4],
+            "updated_at": row[5],
+        }
+
+    def delete_memory(
+        self,
+        user_id: str,
+        memory_id: int,
+        *,
+        workspace_id: str = "legacy",
+    ) -> bool:
+        """软删除指定长期记忆（active = 0）。"""
+
+        now = self._now()
+        with self._db_lock:
+            try:
+                updated = self.connection.execute(
+                    "UPDATE long_term_memories SET active = 0, updated_at = ? "
+                    "WHERE id = ? AND user_id = ? AND workspace_id = ? AND active = 1",
+                    (now, memory_id, user_id, workspace_id),
+                )
+                self.connection.commit()
+                return bool(updated.rowcount)
+            except Exception:
+                self.connection.rollback()
+                raise
+
     def close(self) -> None:
         with self._db_lock:
             self.connection.close()

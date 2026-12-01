@@ -10,7 +10,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 from project_docs import (
     MAX_PROJECT_FILE_SIZE,
@@ -24,6 +24,27 @@ from project_docs import (
 MAX_CHUNK_LINES = 120
 CHUNK_OVERLAP_LINES = 12
 GENERIC_CHUNK_LINES = 80
+BRACE_CODE_SUFFIXES = frozenset(
+    {
+        ".ts", ".tsx", ".js", ".jsx", ".mjs",
+        ".go", ".rs", ".java", ".kt", ".cs", ".cpp", ".c", ".h", ".hpp",
+    }
+)
+SOURCE_CODE_SUFFIXES = frozenset(
+    {
+        ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs",
+        ".go", ".rs", ".java", ".kt", ".cs", ".cpp", ".c", ".h", ".hpp",
+        ".rb", ".php", ".swift", ".dart", ".vue", ".svelte", ".sql", ".sh", ".ps1",
+    }
+)
+RRF_K = 60
+
+
+def compute_content_hash(content: str) -> str:
+    """Compute a whitespace-resilient SHA-256 fingerprint for drift detection."""
+
+    normalized = "\n".join(line.rstrip() for line in content.strip("\n").splitlines())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -34,6 +55,10 @@ class EvidenceChunk:
     end_line: int
     symbol: str
     content: str
+
+    @property
+    def content_hash(self) -> str:
+        return compute_content_hash(self.content)
 
 
 def _evidence_id(path: str, start_line: int, end_line: int, symbol: str, content: str) -> str:
@@ -210,12 +235,144 @@ def _yaml_chunks(path: str, text: str) -> list[EvidenceChunk] | None:
     return chunks
 
 
+_BRACE_DECL_PATTERNS = (
+    re.compile(
+        r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\b"
+    ),
+    re.compile(
+        r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+|public\s+|private\s+|final\s+)*(?:class|interface|type|enum|struct|trait)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b"
+    ),
+    re.compile(
+        r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>"
+    ),
+    re.compile(
+        r"^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\("
+    ),
+    re.compile(
+        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
+    ),
+)
+
+
+def _strip_line_comments_and_strings(line: str) -> str:
+    cleaned = re.sub(r"//.*$", "", line)
+    cleaned = re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`', '""', cleaned)
+    return cleaned
+
+
+def _brace_language_chunks(path: str, text: str) -> list[EvidenceChunk] | None:
+    lines = text.splitlines()
+    if not lines:
+        return []
+    declarations: list[tuple[int, int, str]] = []
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        line = lines[idx]
+        matched_symbol = ""
+        for pattern in _BRACE_DECL_PATTERNS:
+            m = pattern.match(line)
+            if m:
+                matched_symbol = m.group(1)
+                break
+        if not matched_symbol:
+            idx += 1
+            continue
+
+        start_line = idx + 1
+        depth = 0
+        opened = False
+        scan = idx
+        while scan < total:
+            sanitized = _strip_line_comments_and_strings(lines[scan])
+            opens = sanitized.count("{")
+            closes = sanitized.count("}")
+            if opens > 0:
+                opened = True
+            depth += opens - closes
+            if opened and depth <= 0:
+                break
+            if not opened and ";" in sanitized and scan >= idx:
+                break
+            if not opened and scan - idx >= 6:
+                break
+            scan += 1
+
+        end_line = min(total, scan + 1)
+        declarations.append((start_line, end_line, matched_symbol))
+        idx = max(idx + 1, end_line)
+
+    if not declarations:
+        return None
+
+    covered = [False] * total
+    chunks: list[EvidenceChunk] = []
+    for start, end, symbol in declarations:
+        chunks.extend(
+            _line_chunks(
+                path,
+                lines,
+                start,
+                end,
+                symbol,
+                max_lines=MAX_CHUNK_LINES,
+                overlap=CHUNK_OVERLAP_LINES,
+            )
+        )
+        for ln in range(start, end + 1):
+            covered[ln - 1] = True
+
+    cursor = 0
+    while cursor < total:
+        if covered[cursor] or not lines[cursor].strip():
+            cursor += 1
+            continue
+        gap_start = cursor + 1
+        while cursor < total and not covered[cursor]:
+            cursor += 1
+        chunks.extend(
+            _line_chunks(
+                path,
+                lines,
+                gap_start,
+                cursor,
+                "module",
+                max_lines=GENERIC_CHUNK_LINES,
+                overlap=CHUNK_OVERLAP_LINES,
+            )
+        )
+
+    chunks.sort(key=lambda item: (item.start_line, item.end_line))
+    return chunks
+
+
+def _expand_identifier_tokens(text: str) -> str:
+    """Split camelCase, PascalCase, snake_case, and path segments into FTS tokens."""
+
+    raw_words = re.findall(r"[A-Za-z][A-Za-z0-9_]*", text)
+    expanded: list[str] = []
+    for word in raw_words:
+        for part in word.split("_"):
+            if not part:
+                continue
+            expanded.append(part.casefold())
+            subparts = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", part).split()
+            if len(subparts) > 1:
+                expanded.extend(sp.casefold() for sp in subparts if len(sp) >= 2)
+    return " ".join(dict.fromkeys(expanded))
+
+
 def chunk_text(path: str, text: str) -> list[EvidenceChunk]:
     """Split supported project text using syntax appropriate to its file type."""
 
     suffix = Path(path).suffix.casefold()
     if suffix in {".py", ".pyi"}:
         parsed = _python_chunks(path, text)
+        if parsed is not None:
+            return parsed
+    elif suffix in BRACE_CODE_SUFFIXES:
+        parsed = _brace_language_chunks(path, text)
         if parsed is not None:
             return parsed
     elif suffix in {".md", ".mdx", ".markdown"}:
@@ -339,4 +496,298 @@ class Fts5RepositorySearch:
 
     def close(self) -> None:
         with self._lock:
+            self.connection.close()
+
+
+def _is_test_file_path(path: str) -> bool:
+    parts = [p.casefold() for p in path.replace("\\", "/").split("/")]
+    name = parts[-1] if parts else ""
+    return (
+        "tests" in parts
+        or "test" in parts
+        or "__tests__" in parts
+        or name.startswith("test_")
+        or name.endswith((".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx", "_test.py"))
+    )
+
+
+def _is_auxiliary_file_path(path: str) -> bool:
+    parts = [p.casefold() for p in path.replace("\\", "/").split("/")[:-1]]
+    return any(seg in {"experiments", "benchmarks", "benchmark", "examples"} for seg in parts)
+
+
+def is_source_code_path(path: str) -> bool:
+    return Path(path).suffix.casefold() in SOURCE_CODE_SUFFIXES
+
+
+def is_doc_focused_query(query: str) -> bool:
+    folded = query.casefold()
+    return any(
+        kw in folded
+        for kw in ("readme", "release_notes", "changelog", "安装步骤", "环境变量模板", "启动命令", "发布说明")
+    )
+
+
+class HybridCodeRepositorySearch:
+    """Code-first hybrid search combining FTS5 BM25 + cached Qwen dense embeddings via RRF."""
+
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        corpus: Iterable[tuple[str, str]] | None = None,
+        embedder: Any = None,
+        vector_cache_path: str | Path | None = None,
+        code_first: bool = True,
+        default_limit: int = MAX_RESULTS,
+        max_per_file_first_pass: int = 3,
+        min_dense_similarity: float = 0.18,
+    ):
+        self.root = Path(root).resolve()
+        self.embedder = embedder
+        self.code_first = code_first
+        self.default_limit = max(1, int(default_limit))
+        self.max_per_file_first_pass = max(1, int(max_per_file_first_pass))
+        self.min_dense_similarity = min_dense_similarity
+        self.vector_cache_path = Path(vector_cache_path) if vector_cache_path else None
+        self._lock = threading.RLock()
+        self._chunks: list[EvidenceChunk] = []
+        self._chunk_by_id: dict[str, EvidenceChunk] = {}
+        self._dense_matrix: Any = None
+        self._dense_failed = False
+
+        try:
+            self.connection = sqlite3.connect(":memory:", check_same_thread=False)
+            self.connection.execute(
+                "CREATE VIRTUAL TABLE repository_chunks USING fts5("
+                "evidence_id UNINDEXED, path UNINDEXED, symbol UNINDEXED, "
+                "start_line UNINDEXED, end_line UNINDEXED, content UNINDEXED, "
+                "search_text, tokenize='unicode61 remove_diacritics 2')"
+            )
+        except sqlite3.OperationalError as exc:
+            raise RuntimeError("This Python SQLite build does not include FTS5.") from exc
+
+        try:
+            self._build_index(corpus)
+        except Exception:
+            self.connection.close()
+            raise
+
+    def _build_index(self, corpus: Iterable[tuple[str, str]] | None = None) -> None:
+        records = []
+        seen: set[str] = set()
+        for path, content in (_eligible_corpus(self.root) if corpus is None else corpus):
+            for chunk in chunk_text(path, content):
+                if chunk.evidence_id in seen:
+                    continue
+                seen.add(chunk.evidence_id)
+                self._chunks.append(chunk)
+                self._chunk_by_id[chunk.evidence_id] = chunk
+                expanded = _expand_identifier_tokens(f"{path} {chunk.symbol} {chunk.content[:1200]}")
+                search_text = f"{path} {chunk.symbol} {expanded}\n{chunk.content}"
+                records.append(
+                    (
+                        chunk.evidence_id,
+                        chunk.path,
+                        chunk.symbol,
+                        chunk.start_line,
+                        chunk.end_line,
+                        chunk.content,
+                        search_text,
+                    )
+                )
+        self.connection.executemany(
+            "INSERT INTO repository_chunks "
+            "(evidence_id, path, symbol, start_line, end_line, content, search_text) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            records,
+        )
+        self.connection.commit()
+
+    def _ensure_dense_vectors(self) -> Any:
+        if self.embedder is None or self._dense_failed or not self._chunks:
+            return None
+        with self._lock:
+            if self._dense_matrix is not None:
+                return self._dense_matrix
+            try:
+                import numpy as np
+
+                model_tag = str(getattr(self.embedder, "model_name", "custom-embedder"))
+                cached_map: dict[str, Any] = {}
+                cache_conn: sqlite3.Connection | None = None
+                if self.vector_cache_path is not None:
+                    self.vector_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    cache_conn = sqlite3.connect(str(self.vector_cache_path), timeout=15)
+                    cache_conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS code_chunk_vectors (
+                            model_name TEXT NOT NULL,
+                            evidence_id TEXT NOT NULL,
+                            dimension INTEGER NOT NULL,
+                            embedding BLOB NOT NULL,
+                            PRIMARY KEY (model_name, evidence_id)
+                        )
+                        """
+                    )
+                    placeholders = ",".join("?" for _ in self._chunks)
+                    rows = cache_conn.execute(
+                        f"SELECT evidence_id, dimension, embedding FROM code_chunk_vectors "
+                        f"WHERE model_name = ? AND evidence_id IN ({placeholders})",
+                        [model_tag, *(c.evidence_id for c in self._chunks)],
+                    ).fetchall()
+                    for eid, dim, blob in rows:
+                        cached_map[eid] = np.frombuffer(blob, dtype="float32", count=int(dim)).copy()
+
+                missing = [c for c in self._chunks if c.evidence_id not in cached_map]
+                if missing:
+                    passages = [
+                        f"file: {c.path} | symbol: {c.symbol}\n{c.content[:1800]}"
+                        for c in missing
+                    ]
+                    encoded = np.asarray(
+                        self.embedder.encode(passages, is_query=False),
+                        dtype="float32",
+                    )
+                    if encoded.ndim == 1:
+                        encoded = encoded.reshape(1, -1)
+                    to_insert = []
+                    for chunk, vec in zip(missing, encoded):
+                        cached_map[chunk.evidence_id] = vec
+                        to_insert.append(
+                            (model_tag, chunk.evidence_id, int(vec.shape[0]), vec.tobytes())
+                        )
+                    if cache_conn is not None and to_insert:
+                        cache_conn.executemany(
+                            "INSERT OR REPLACE INTO code_chunk_vectors "
+                            "(model_name, evidence_id, dimension, embedding) VALUES (?, ?, ?, ?)",
+                            to_insert,
+                        )
+                        cache_conn.commit()
+                if cache_conn is not None:
+                    cache_conn.close()
+
+                ordered = [cached_map[c.evidence_id] for c in self._chunks]
+                self._dense_matrix = np.vstack(ordered).astype("float32")
+                return self._dense_matrix
+            except Exception:
+                self._dense_failed = True
+                return None
+
+    def _fts_candidates(self, query: str, candidate_limit: int = 40) -> list[EvidenceChunk]:
+        terms = _workspace_terms(query)
+        expanded_terms = _expand_identifier_tokens(query).split()
+        all_terms = list(dict.fromkeys([*terms, *expanded_terms]))
+        match_query = " OR ".join(f'"{t.replace(chr(34), chr(34) * 2)}"' for t in all_terms if t)
+        if not match_query:
+            return []
+        with self._lock:
+            rows = self.connection.execute(
+                "SELECT evidence_id, path, start_line, end_line, symbol, content "
+                "FROM repository_chunks WHERE repository_chunks MATCH ? "
+                "ORDER BY bm25(repository_chunks), path, start_line LIMIT ?",
+                (match_query, candidate_limit),
+            ).fetchall()
+        return [EvidenceChunk(*row) for row in rows]
+
+    def _dense_candidates(self, query: str, candidate_limit: int = 40) -> list[tuple[EvidenceChunk, float]]:
+        matrix = self._ensure_dense_vectors()
+        if matrix is None:
+            return []
+        try:
+            import numpy as np
+
+            q_vec = np.asarray(self.embedder.encode([query], is_query=True), dtype="float32")
+            if q_vec.ndim == 2:
+                q_vec = q_vec[0]
+            if matrix.shape[1] != q_vec.shape[0]:
+                return []
+            scores = matrix @ q_vec
+            ranked_indices = np.argsort(-scores)[:candidate_limit]
+            hits: list[tuple[EvidenceChunk, float]] = []
+            for idx in ranked_indices:
+                sim = float(scores[int(idx)])
+                if sim >= self.min_dense_similarity:
+                    hits.append((self._chunks[int(idx)], sim))
+            return hits
+        except Exception:
+            return []
+
+    def _diversify_by_file(self, pool: list[EvidenceChunk]) -> list[EvidenceChunk]:
+        counts: dict[str, int] = {}
+        primary: list[EvidenceChunk] = []
+        overflow: list[EvidenceChunk] = []
+        for chunk in pool:
+            used = counts.get(chunk.path, 0)
+            if used < self.max_per_file_first_pass:
+                counts[chunk.path] = used + 1
+                primary.append(chunk)
+            else:
+                overflow.append(chunk)
+        return [*primary, *overflow]
+
+    def search(self, query: str, *, limit: int | None = None) -> list[EvidenceChunk]:
+        effective_limit = max(1, self.default_limit if limit is None else limit)
+        fts_hits = self._fts_candidates(query, candidate_limit=max(60, effective_limit * 5))
+        dense_hits = self._dense_candidates(query, candidate_limit=max(60, effective_limit * 5))
+        if not fts_hits and not dense_hits:
+            return []
+
+        q_folded = query.casefold()
+        wants_tests = any(tok in q_folded for tok in ("test", "unittest", "vitest", "测试", "单测"))
+        wants_aux = any(tok in q_folded for tok in ("experiment", "swe_qa", "benchmark", "实验", "评测"))
+        doc_query = is_doc_focused_query(query)
+
+        rrf_scores: dict[str, float] = {}
+        for rank, chunk in enumerate(fts_hits, start=1):
+            rrf_scores[chunk.evidence_id] = rrf_scores.get(chunk.evidence_id, 0.0) + 1.0 / (RRF_K + rank)
+        for rank, (chunk, sim) in enumerate(dense_hits, start=1):
+            rrf_scores[chunk.evidence_id] = (
+                rrf_scores.get(chunk.evidence_id, 0.0)
+                + (1.25 / (RRF_K + rank))
+                + sim * 0.008
+            )
+
+        def adjusted_score(eid: str) -> tuple[float, str, int]:
+            c = self._chunk_by_id[eid]
+            base = rrf_scores[eid]
+            if _is_test_file_path(c.path) and not wants_tests:
+                base *= 0.62
+            elif _is_auxiliary_file_path(c.path) and not wants_aux:
+                base *= 0.80
+            elif is_source_code_path(c.path) and not doc_query:
+                base *= 1.32
+            return (-base, c.path, c.start_line)
+
+        ranked_ids = sorted(rrf_scores.keys(), key=adjusted_score)
+        ranked_chunks = [self._chunk_by_id[eid] for eid in ranked_ids]
+
+        if not self.code_first or doc_query or effective_limit == 1:
+            return ranked_chunks[:effective_limit]
+
+        code_pool = self._diversify_by_file([c for c in ranked_chunks if is_source_code_path(c.path)])
+        doc_pool = [c for c in ranked_chunks if not is_source_code_path(c.path)]
+
+        if not code_pool:
+            return ranked_chunks[:effective_limit]
+
+        # Reserve at least (limit - 1) slots for real source code, and cap docs at 1 slot
+        # when source code hits exist so Markdown walls never waste the 4k token budget!
+        min_code_slots = max(1, effective_limit - 1)
+        selected: list[EvidenceChunk] = list(code_pool[:min_code_slots])
+        if len(selected) < effective_limit and doc_pool:
+            selected.append(doc_pool[0])
+        if len(selected) < effective_limit:
+            used = {c.evidence_id for c in selected}
+            for extra in code_pool[min_code_slots:]:
+                if extra.evidence_id not in used:
+                    selected.append(extra)
+                    used.add(extra.evidence_id)
+                    if len(selected) >= effective_limit:
+                        break
+        return selected[:effective_limit]
+
+    def close(self) -> None:
+        with self._lock:
+            self._dense_matrix = None
             self.connection.close()

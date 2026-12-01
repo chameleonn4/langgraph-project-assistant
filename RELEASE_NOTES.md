@@ -41,3 +41,22 @@
 - 真实模型验证：助手连接检查成功；对同一道已准备的 SWE-QA-Pro 题分别运行 baseline、FTS5/BM25、Qwen dense 和 Qwen hybrid，4 种策略均成功生成答案且引用 ID 校验通过。每种策略只验证 1 题，本次未运行完整 52 题开发集或 208 题留出集。
 
 从空缓存重新下载数据集、源码和本地模型未在这轮发布审计中执行；正式发布前应在干净环境按 README 完成安装检查。
+
+---
+
+# v0.4.0（候选草案；全栈项目学习工作台升级）
+
+建议用于全栈学习工作台里程碑（M1–M4）合入后的版本发布记录。
+
+## 主要变化
+
+- **全栈学习工作台重构与文档收敛（M1–M4 垂直切片）**：合并精简根目录重复文档（移除冗余 `CLAUDE.md`，将原过渡期交接文档正式收敛为 `ARCHITECTURE.md` 并对齐 `README.md`），打通「引导式学习」「自由源码问答」「项目深挖面试演练」与「认知掌握账本」四大工作区能力，前端拆分为独立模块化组件并支持右侧代码核查区拖拽拉宽与窗口增高。
+- **PPR 双模仓库地图与防漂移 CodeTour（`repo_map.py`）**：基于 AST 与模块导入构建确定性符号依赖图（支持无偏 PageRank 全局架构概览与带偏置 PPR 功能路线切片），接入符号表门禁拦截幻觉路径；导览步与掌握记录绑定 `SmartAnchor`，支持行号平移自动自愈与代码重构哈希漂移告警，并自动过滤 `benchmark_data/` 等非项目源码目录。
+- **前置隐藏 Rubric 费曼验证与双源正交面试引擎（`learning_engine.py`、`interview_probes.py`、`interview_engine.py`）**：服务端前置锁定前端不可见的 `HiddenRubric`，提供两级防剧透线索与最多 2 轮有界追问；内置六大工程切面探针矩阵，严格以本地仓库源码作为唯一事实判据、岗位 JD 仅作为选题权重偏置，结题输出三维复盘报告并回链薄弱导览步。
+- **多语言混合代码检索与证据分散度扩容（`repo_search.py`、`project_docs.py`）**：扩展多语言符号分块与标识符分词，新增 `HybridCodeRepositorySearch`（FTS5 BM25 × 本地缓存 `Qwen3-Embedding-0.6B` RRF 混合检索 + 源码槽位优先 + 单文件首轮上限 3 块分散度控制）；Web 单次检索提升至 16 个证据块、8,000 模型 token 预算（CLI 与 SWE-QA-Pro 评测默认参数保持不变）。
+- **后置引用审计、固定间隔网关重试与全链路输出保障（`llm_demo.py`、`web_app.py`、`memory.py`）**：新增确定性 `CitationAuditor` 三态引用校验、按轮证据快照归档与分叉重跑清理、长期记忆 CRUD 与自动提取开关；接入 `FixedIntervalRetryLLM`（120 秒超时、固定 10 秒间隔、最多 6 次重试）以及 `guarantee_output=True` 兜底合成与历史中断会话自动恢复。
+
+## 本地验证
+
+- Python 离线测试：179 项全部通过；全模块 `compileall` 语法编译、`pip check` 依赖检查与最小 StateGraph 示例通过。
+- 前端测试与构建：Vitest 6 项组件与渲染测试全部通过；TypeScript 类型检查与 Vite 生产构建通过。
