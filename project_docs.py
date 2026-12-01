@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 import os
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
@@ -14,17 +15,27 @@ from fastmcp import FastMCP
 PROJECT_ROOT = Path(__file__).resolve().parent
 ALLOWED_DOCS = (
     "README.md",
-    "CLAUDE.md",
+    "ARCHITECTURE.md",
+    "RELEASE_NOTES.md",
     "main.py",
     "llm_demo.py",
     "memory.py",
     "project_docs.py",
+    "repo_search.py",
+    "request_budget.py",
+    "repo_map.py",
+    "learning_engine.py",
+    "interview_probes.py",
+    "interview_engine.py",
+    "web_app.py",
     "requirements.txt",
     "tests/app/test_llm_demo.py",
 )
 MAX_QUERY_LENGTH = 200
 MAX_RESULTS = 5
+WEB_SEARCH_MAX_RESULTS = 16
 DEFAULT_EVIDENCE_TOKENS_PER_TOOL_CALL = 4_000
+WEB_EVIDENCE_TOKENS_PER_TOOL_CALL = 8_000
 MAX_SNIPPET_LENGTH: int | None = None
 MAX_DOCUMENT_LENGTH: int | None = None
 MAX_PROJECT_FILES = 1500
@@ -46,9 +57,11 @@ EXCLUDED_DIRECTORIES = frozenset(
         "bower_components", "site-packages", "vendor", "models", "model_cache", "model-cache",
         "huggingface", ".huggingface", ".cache", "cache", "caches", "__pycache__",
         ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", "dist", "build", "target",
-        "coverage", ".next", ".nuxt", ".turbo", "out", "generated", "artifacts",
+        "coverage", "htmlcov", ".next", ".nuxt", ".turbo", "out", "generated", "artifacts",
         ".ssh", ".aws", ".azure", ".gnupg", "__pypackages__", ".nox", ".gradle",
         ".dart_tool", "cmake-build-debug", "cmake-build-release", "secrets", "credentials",
+        "benchmark_data", "benchmarks_data", "deliverables", ".metrics", ".test-tmp",
+        ".vscode", ".idea",
     }
 )
 EXCLUDED_FILENAMES = frozenset(
@@ -186,31 +199,87 @@ def _safe_workspace_doc_path(root: Path, doc_id: str) -> Path:
     return candidate
 
 
+def _gitignored_directory_rules(base: Path) -> tuple[set[str], set[str]]:
+    """Parse simple directory rules (e.g. '/benchmark_data/', 'dist/') from root .gitignore."""
+
+    root_dirs: set[str] = set()
+    any_dirs: set[str] = set()
+    gitignore = base / ".gitignore"
+    try:
+        if gitignore.is_symlink() or not gitignore.is_file():
+            return root_dirs, any_dirs
+        lines = gitignore.read_text(encoding="utf-8", errors="ignore").splitlines()[:400]
+    except OSError:
+        return root_dirs, any_dirs
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith(("#", "!")) or not line.endswith("/"):
+            continue
+        if any(ch in line for ch in ("*", "?", "[")):
+            continue
+        anchored = line.startswith("/")
+        cleaned = line.strip("/").casefold()
+        if not cleaned:
+            continue
+        if anchored or "/" in cleaned:
+            root_dirs.add(cleaned)
+        else:
+            any_dirs.add(cleaned)
+    return root_dirs, any_dirs
+
+
+def _is_gitignored_relative(relative: Path, root_dirs: set[str], any_dirs: set[str]) -> bool:
+    if not root_dirs and not any_dirs:
+        return False
+    folded_parts = [p.casefold() for p in relative.parts]
+    if any_dirs and any(part in any_dirs for part in folded_parts):
+        return True
+    if root_dirs:
+        rel_posix = "/".join(folded_parts)
+        for prefix in root_dirs:
+            if rel_posix == prefix or rel_posix.startswith(f"{prefix}/"):
+                return True
+    return False
+
+
 def _workspace_files(root: Path):
     base = _fixed_workspace_root(root)
+    root_ignored, any_ignored = _gitignored_directory_rules(base)
     count = 0
-    for current, directories, filenames in os.walk(base, topdown=True, followlinks=False):
-        current_path = Path(current)
-        directories.sort(key=str.casefold)
-        filenames.sort(key=str.casefold)
-        safe_directories = []
-        for name in directories:
-            child = current_path / name
-            relative = child.relative_to(base)
-            if _excluded_directory(name) or _excluded_relative_path(relative):
-                continue
-            if child.is_symlink() or getattr(child, "is_junction", lambda: False)():
-                continue
+    queue: deque[Path] = deque([base])
+
+    while queue:
+        current_path = queue.popleft()
+        try:
+            with os.scandir(current_path) as it:
+                entries = list(it)
+        except OSError:
+            continue
+
+        dir_names: list[str] = []
+        file_names: list[str] = []
+        for entry in entries:
             try:
-                resolved = child.resolve(strict=True)
-            except (OSError, RuntimeError):
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    dir_names.append(entry.name)
+                elif entry.is_file(follow_symlinks=False):
+                    file_names.append(entry.name)
+            except OSError:
                 continue
-            if resolved.is_relative_to(base) and resolved.is_dir():
-                safe_directories.append(name)
-        directories[:] = safe_directories
-        for filename in filenames:
+
+        dir_names.sort(key=str.casefold)
+        file_names.sort(key=str.casefold)
+
+        for filename in file_names:
             relative = (current_path / filename).relative_to(base)
-            if _excluded_relative_path(relative) or relative.suffix.casefold() not in WORKSPACE_SUFFIXES:
+            if (
+                _excluded_relative_path(relative)
+                or _is_gitignored_relative(relative.parent, root_ignored, any_ignored)
+                or relative.suffix.casefold() not in WORKSPACE_SUFFIXES
+            ):
                 continue
             try:
                 path = _safe_workspace_doc_path(base, relative.as_posix())
@@ -220,6 +289,24 @@ def _workspace_files(root: Path):
             count += 1
             if count >= MAX_PROJECT_FILES:
                 return
+
+        for name in dir_names:
+            child = current_path / name
+            relative = child.relative_to(base)
+            if (
+                _excluded_directory(name)
+                or _excluded_relative_path(relative)
+                or _is_gitignored_relative(relative, root_ignored, any_ignored)
+            ):
+                continue
+            if child.is_symlink() or getattr(child, "is_junction", lambda: False)():
+                continue
+            try:
+                resolved = child.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if resolved.is_relative_to(base) and resolved.is_dir():
+                queue.append(child)
 
 
 def _workspace_terms(query: str) -> list[str]:
@@ -267,6 +354,47 @@ def _read_workspace(root: Path, doc_id: str) -> str:
     if MAX_DOCUMENT_LENGTH is not None and len(content) > MAX_DOCUMENT_LENGTH:
         return content[:MAX_DOCUMENT_LENGTH] + "\n[资料已截断]"
     return content
+
+
+MAX_SNIPPET_WINDOW_LINES = 200
+
+
+def read_workspace_snippet(
+    root: str | Path,
+    doc_id: str,
+    *,
+    start_line: int = 1,
+    end_line: int = 80,
+) -> dict[str, object]:
+    """Read a bounded, path-validated source snippet from a workspace file."""
+
+    if type(start_line) is not int or type(end_line) is not int or start_line < 1 or end_line < start_line:
+        raise ValueError("行号范围无效：start_line 和 end_line 必须是满足 1 <= start <= end 的正整数。")
+    base = _fixed_workspace_root(Path(root))
+    normalized_id = doc_id.replace("\\", "/")
+    content = _read_workspace_text(base, normalized_id, MAX_PROJECT_FILE_SIZE)
+    lines = content.splitlines()
+    total_lines = len(lines)
+    if total_lines == 0:
+        return {
+            "path": normalized_id,
+            "start_line": 1,
+            "end_line": 1,
+            "total_lines": 0,
+            "content": "",
+            "truncated_window": False,
+        }
+    actual_start = min(start_line, total_lines)
+    capped_end = min(end_line, actual_start + MAX_SNIPPET_WINDOW_LINES - 1, total_lines)
+    snippet = "\n".join(lines[actual_start - 1 : capped_end])
+    return {
+        "path": normalized_id,
+        "start_line": actual_start,
+        "end_line": capped_end,
+        "total_lines": total_lines,
+        "content": snippet,
+        "truncated_window": end_line > capped_end,
+    }
 
 
 def _read_workspace_text(root: Path, doc_id: str, limit: int | None) -> str:
@@ -363,9 +491,14 @@ def tuned_project_docs_server(
     *,
     dynamic: bool = False,
     token_counter: Callable[[str], int],
+    tool_observer: Callable[[dict], None] | None = None,
+    embedder: object = None,
+    vector_cache_path: str | Path | None = None,
+    search_limit: int | None = None,
+    evidence_budget_tokens: int | None = DEFAULT_EVIDENCE_TOKENS_PER_TOOL_CALL,
 ):
-    """Production FTS5/BM25 tools with the selected per-call evidence budget."""
-    from repo_search import Fts5RepositorySearch
+    """Production code-first Hybrid (BM25 + Dense) or FTS5 tools with per-call evidence budget."""
+    from repo_search import Fts5RepositorySearch, HybridCodeRepositorySearch
 
     project_root = Path(root).resolve()
     if not project_root.is_dir():
@@ -380,14 +513,26 @@ def tuned_project_docs_server(
             except (OSError, UnicodeError, ValueError):
                 continue
 
-    index = Fts5RepositorySearch(project_root, corpus=None if dynamic else allowed_corpus())
+    effective_limit = search_limit if search_limit is not None else MAX_RESULTS
+    if dynamic or embedder is not None or search_limit is not None:
+        index = HybridCodeRepositorySearch(
+            project_root,
+            corpus=None if dynamic else allowed_corpus(),
+            embedder=embedder,
+            vector_cache_path=vector_cache_path,
+            code_first=True,
+            default_limit=effective_limit,
+        )
+    else:
+        index = Fts5RepositorySearch(project_root, corpus=allowed_corpus())
     try:
         yield build_project_docs_server(
             project_root,
             dynamic=dynamic,
             search_index=index,
-            evidence_budget_tokens=DEFAULT_EVIDENCE_TOKENS_PER_TOOL_CALL,
+            evidence_budget_tokens=evidence_budget_tokens,
             token_counter=token_counter,
+            tool_observer=tool_observer,
         )
     finally:
         index.close()
@@ -434,7 +579,7 @@ def build_project_docs_server(
 
     @server.tool
     def search_project_docs(query: str) -> str:
-        """在当前项目安全资料范围内搜索；query 最多 200 字符，最多返回 5 个证据块。"""
+        """在当前仓库的源代码文件（函数/类/组件实现）与项目文档中搜索；query 建议同时包含英文代码标识符/模块名与技术关键词（最多 200 字符，返回最多 5 个源码优先证据块）。"""
 
         try:
             if search_index is not None:
@@ -478,7 +623,7 @@ def build_project_docs_server(
 
     @server.tool
     def read_project_doc(doc_id: str) -> str:
-        """读取一份项目内安全资料；doc_id 必须是搜索结果中的项目相对文件路径。"""
+        """读取一份仓库内的源代码文件或说明文档全文；doc_id 必须是项目相对文件路径（如 llm_demo.py 或 frontend/src/App.tsx）。"""
 
         try:
             result = _read_workspace(project_root, doc_id) if dynamic else _read(project_root, doc_id)
