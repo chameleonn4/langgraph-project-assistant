@@ -1,137 +1,13 @@
-# 文件用途：提供本地 Embedding 模型和基于 SQLite 的长期记忆存取。
-"""本地 Embedding 和长期记忆存储。
-
-Embedding 模型在进程内首次 encode 时加载：hf download 检查/下载到缓存，
-再由 SentenceTransformers 加载本地快照。同一进程后续编码复用模型实例。
-"""
+# 文件用途：基于 SQLite 的长期记忆存取；向量按模型标记，换 Embedding 模型后自动重算。
+"""长期记忆存储。Embedding 由调用方注入（应用中为硅基流动 bge-m3，见 retrieval_models.py）。"""
 
 from __future__ import annotations
 
-import os
 import sqlite3
 import threading
-import subprocess
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-
-
-class LocalEmbeddingModel:
-    """使用本地 SentenceTransformers 模型生成向量。"""
-
-    def __init__(
-        self,
-        model_name: str,
-        cache_dir: str | Path | None = None,
-        device: str | None = None,
-    ):
-        self.model_name = model_name
-        self.cache_dir = Path(cache_dir) if cache_dir else None
-        configured_device = os.getenv("EMBEDDING_DEVICE", "auto") if device is None else device
-        self.device = configured_device.strip().lower() or "auto"
-        self._model: Any = None
-
-    def _load(self) -> Any:
-        if self._model is not None:
-            return self._model
-        try:
-            from sentence_transformers import SentenceTransformer
-            import torch
-        except ImportError as exc:
-            raise RuntimeError(
-                "缺少本地 Embedding 依赖，请先执行：python -m pip install -r requirements.txt"
-            ) from exc
-        requested_device = self.device
-        if requested_device == "auto":
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-        elif requested_device == "cpu":
-            device = "cpu"
-        elif requested_device == "cuda" or (
-            requested_device.startswith("cuda:")
-            and requested_device.removeprefix("cuda:").isdigit()
-        ):
-            if not torch.cuda.is_available():
-                raise RuntimeError(
-                    "EMBEDDING_DEVICE 指定了 CUDA，但当前 PyTorch 无法使用 CUDA。"
-                )
-            device = requested_device
-        else:
-            raise ValueError("EMBEDDING_DEVICE 只能是 auto、cpu、cuda 或 cuda:N。")
-        if self.cache_dir:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            from huggingface_hub import snapshot_download
-
-            cli_name = "hf.exe" if os.name == "nt" else "hf"
-            cli_path = Path(sys.executable).with_name(cli_name)
-            if not cli_path.is_file():
-                raise FileNotFoundError(
-                    "找不到当前 Python 环境中的 hf CLI，请使用项目虚拟环境安装 requirements.txt。"
-                )
-            workers = int(os.getenv("HF_DOWNLOAD_WORKERS", "8"))
-            if workers < 1:
-                raise ValueError("HF_DOWNLOAD_WORKERS 必须是正整数。")
-            cache_dir = str(self.cache_dir) if self.cache_dir else None
-            command = [
-                str(cli_path),
-                "download",
-                self.model_name,
-                "--max-workers",
-                str(workers),
-            ]
-            if cache_dir:
-                command.extend(["--cache-dir", cache_dir])
-            print("Embedding：通过 hf download 检查/下载缓存……", flush=True)
-            subprocess.run(command, check=True, env=os.environ.copy())
-            snapshot_path = snapshot_download(
-                repo_id=self.model_name,
-                cache_dir=cache_dir,
-                local_files_only=True,
-            )
-            print(f"Embedding：从本地快照加载权重（{device}）……", flush=True)
-            self._model = SentenceTransformer(
-                snapshot_path,
-                device=device,
-                cache_folder=str(self.cache_dir) if self.cache_dir else None,
-                trust_remote_code=True,
-            )
-        except Exception as exc:
-            raise RuntimeError(
-                f"无法加载 Embedding 模型 {self.model_name}。首次运行会从 Hugging Face 下载，"
-                f"请检查网络、磁盘空间和模型名称。原因：{exc}"
-            ) from exc
-        return self._model
-
-    def encode(self, texts: list[str], *, is_query: bool = False, batch_size: int = 32) -> Any:
-        if not texts:
-            return []
-        if type(batch_size) is not int or batch_size < 1:
-            raise ValueError("batch_size 必须是正整数。")
-        try:
-            import numpy as np
-        except ImportError as exc:
-            raise RuntimeError("缺少 numpy，请先执行：python -m pip install -r requirements.txt") from exc
-        model = self._load()
-        kwargs = {
-            "normalize_embeddings": True,
-            "convert_to_numpy": True,
-            "show_progress_bar": False,
-            "batch_size": batch_size,
-        }
-        # 仅使用模型已定义的 query prompt；不吞掉其他编码错误。
-        if is_query and "query" in model.prompts:
-            kwargs["prompt_name"] = "query"
-        vectors = model.encode(texts, **kwargs)
-        array = np.asarray(vectors, dtype="float32")
-        if array.ndim == 1:
-            array = array.reshape(1, -1)
-        return array
-
-    def warm_up(self) -> int:
-        """加载/下载模型并返回向量维度。"""
-
-        return int(self.encode(["模型下载测试"], is_query=True).shape[1])
 
 
 class LongTermMemoryStore:
@@ -140,7 +16,7 @@ class LongTermMemoryStore:
     def __init__(
         self,
         database_path: str | Path,
-        embedder: LocalEmbeddingModel,
+        embedder: Any,
         dedup_threshold: float = 0.88,
         top_k: int = 5,
         min_similarity: float = 0.25,
@@ -165,7 +41,8 @@ class LongTermMemoryStore:
                 workspace_id TEXT NOT NULL DEFAULT 'legacy',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                active INTEGER NOT NULL DEFAULT 1
+                active INTEGER NOT NULL DEFAULT 1,
+                embedding_model TEXT NOT NULL DEFAULT ''
             )
             """
         )
@@ -175,6 +52,11 @@ class LongTermMemoryStore:
         if "workspace_id" not in columns:
             self.connection.execute(
                 "ALTER TABLE long_term_memories ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'legacy'"
+            )
+        if "embedding_model" not in columns:
+            # Older rows carry no model tag; they are re-embedded with the current model on first use.
+            self.connection.execute(
+                "ALTER TABLE long_term_memories ADD COLUMN embedding_model TEXT NOT NULL DEFAULT ''"
             )
         self.connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_long_term_memories_scope "
@@ -196,14 +78,43 @@ class LongTermMemoryStore:
 
         return np.frombuffer(blob, dtype="float32", count=dimension)
 
+    def _model_tag(self) -> str:
+        return str(getattr(self.embedder, "model_name", "custom-embedder"))
+
     def _existing(self, user_id: str, workspace_id: str = "legacy") -> list[tuple[int, str, Any]]:
+        """Active memories of one scope; rows embedded by another model are re-embedded first.
+
+        Vectors from different models can share a dimension (Qwen3-0.6B and bge-m3 are both
+        1024-d), so comparing them would silently produce meaningless similarities.
+        """
+
+        tag = self._model_tag()
+        refreshed: dict[int, Any] = {}
         with self._db_lock:
             rows = self.connection.execute(
-                "SELECT id, content, embedding, dimension FROM long_term_memories "
+                "SELECT id, content, embedding, dimension, embedding_model FROM long_term_memories "
                 "WHERE user_id = ? AND workspace_id = ? AND active = 1",
                 (user_id, workspace_id),
             ).fetchall()
-        return [(row[0], row[1], self._from_blob(row[2], row[3])) for row in rows]
+            stale = [row for row in rows if row[4] != tag]
+            if stale:
+                vectors = self.embedder.encode([row[1] for row in stale], is_query=False)
+                try:
+                    for row, vector in zip(stale, vectors):
+                        self.connection.execute(
+                            "UPDATE long_term_memories SET embedding = ?, dimension = ?, embedding_model = ? "
+                            "WHERE id = ?",
+                            (self._to_blob(vector), len(vector), tag, row[0]),
+                        )
+                        refreshed[row[0]] = vector
+                    self.connection.commit()
+                except Exception:
+                    self.connection.rollback()
+                    raise
+        return [
+            (row[0], row[1], refreshed[row[0]] if row[0] in refreshed else self._from_blob(row[2], row[3]))
+            for row in rows
+        ]
 
     def save_candidates(
         self,
@@ -242,16 +153,16 @@ class LongTermMemoryStore:
                     if duplicate_id is None:
                         cursor = self.connection.execute(
                             "INSERT INTO long_term_memories "
-                            "(user_id, content, embedding, dimension, source_thread_id, workspace_id, created_at, updated_at) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                            (user_id, text, self._to_blob(vector), len(vector), thread_id, workspace_id, now, now),
+                            "(user_id, content, embedding, dimension, source_thread_id, workspace_id, created_at, updated_at, embedding_model) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (user_id, text, self._to_blob(vector), len(vector), thread_id, workspace_id, now, now, self._model_tag()),
                         )
                         existing.append((cursor.lastrowid, text, vector))
                     else:
                         self.connection.execute(
-                            "UPDATE long_term_memories SET content = ?, embedding = ?, dimension = ?, "
+                            "UPDATE long_term_memories SET content = ?, embedding = ?, dimension = ?, embedding_model = ?, "
                             "source_thread_id = ?, workspace_id = ?, updated_at = ? WHERE id = ?",
-                            (text, self._to_blob(vector), len(vector), thread_id, workspace_id, now, duplicate_id),
+                            (text, self._to_blob(vector), len(vector), self._model_tag(), thread_id, workspace_id, now, duplicate_id),
                         )
                         existing = [
                             (memory_id, text, vector) if memory_id == duplicate_id else (memory_id, content, old_vector)
@@ -353,16 +264,16 @@ class LongTermMemoryStore:
                 if target_id is None:
                     cursor = self.connection.execute(
                         "INSERT INTO long_term_memories "
-                        "(user_id, content, embedding, dimension, source_thread_id, workspace_id, created_at, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (user_id, text, self._to_blob(vector), len(vector), source_thread_id, workspace_id, now, now),
+                        "(user_id, content, embedding, dimension, source_thread_id, workspace_id, created_at, updated_at, embedding_model) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (user_id, text, self._to_blob(vector), len(vector), source_thread_id, workspace_id, now, now, self._model_tag()),
                     )
                     target_id = int(cursor.lastrowid)
                 else:
                     self.connection.execute(
-                        "UPDATE long_term_memories SET content = ?, embedding = ?, dimension = ?, "
+                        "UPDATE long_term_memories SET content = ?, embedding = ?, dimension = ?, embedding_model = ?, "
                         "source_thread_id = ?, updated_at = ? WHERE id = ?",
-                        (text, self._to_blob(vector), len(vector), source_thread_id, now, target_id),
+                        (text, self._to_blob(vector), len(vector), self._model_tag(), source_thread_id, now, target_id),
                     )
                 self.connection.commit()
                 row = self.connection.execute(
@@ -406,9 +317,9 @@ class LongTermMemoryStore:
         with self._db_lock:
             try:
                 updated = self.connection.execute(
-                    "UPDATE long_term_memories SET content = ?, embedding = ?, dimension = ?, updated_at = ? "
-                    "WHERE id = ? AND user_id = ? AND workspace_id = ? AND active = 1",
-                    (text, self._to_blob(vector), len(vector), now, memory_id, user_id, workspace_id),
+                    "UPDATE long_term_memories SET content = ?, embedding = ?, dimension = ?, embedding_model = ?, "
+                    "updated_at = ? WHERE id = ? AND user_id = ? AND workspace_id = ? AND active = 1",
+                    (text, self._to_blob(vector), len(vector), self._model_tag(), now, memory_id, user_id, workspace_id),
                 )
                 if not updated.rowcount:
                     self.connection.rollback()

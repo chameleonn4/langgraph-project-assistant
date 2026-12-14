@@ -1,16 +1,18 @@
-# 文件用途：实现项目源码分块，以及基线和 FTS5/BM25 检索。
-"""Comparable baseline and SQLite FTS5/BM25 search over repository snapshots."""
+# 文件用途：实现项目源码分块，以及基线、FTS5/BM25 与 BM25 × 向量 + Rerank 混合检索。
+"""Comparable baseline, SQLite FTS5/BM25 and hybrid (BM25 + dense + rerank) repository search."""
 
 from __future__ import annotations
 
 import ast
 import hashlib
+import logging
 import re
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from project_docs import (
     MAX_PROJECT_FILE_SIZE,
@@ -38,6 +40,14 @@ SOURCE_CODE_SUFFIXES = frozenset(
     }
 )
 RRF_K = 60
+EMBEDDING_PASSAGE_CHARS = 1800
+EMBEDDING_BATCH_SIZE = 64
+DEFAULT_RERANK_CANDIDATES = 40
+# A failed remote call disables that stage for this long instead of for the index lifetime.
+DENSE_RETRY_SECONDS = 60.0
+RERANK_RETRY_SECONDS = 60.0
+
+logger = logging.getLogger(__name__)
 
 
 def compute_content_hash(content: str) -> str:
@@ -528,8 +538,16 @@ def is_doc_focused_query(query: str) -> bool:
     )
 
 
+def _passage_text(chunk: EvidenceChunk) -> str:
+    return f"file: {chunk.path} | symbol: {chunk.symbol}\n{chunk.content[:EMBEDDING_PASSAGE_CHARS]}"
+
+
 class HybridCodeRepositorySearch:
-    """Code-first hybrid search combining FTS5 BM25 + cached Qwen dense embeddings via RRF."""
+    """Code-first hybrid search: FTS5 BM25 + cached dense vectors fused by RRF, then optional rerank.
+
+    Each stage degrades on its own: without vectors the search is BM25-only, and when
+    the reranker fails the RRF order is kept. A failed stage is retried after a cooldown.
+    """
 
     def __init__(
         self,
@@ -542,19 +560,27 @@ class HybridCodeRepositorySearch:
         default_limit: int = MAX_RESULTS,
         max_per_file_first_pass: int = 3,
         min_dense_similarity: float = 0.18,
+        reranker: Any = None,
+        rerank_candidates: int = DEFAULT_RERANK_CANDIDATES,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.root = Path(root).resolve()
         self.embedder = embedder
+        self.reranker = reranker
         self.code_first = code_first
         self.default_limit = max(1, int(default_limit))
         self.max_per_file_first_pass = max(1, int(max_per_file_first_pass))
         self.min_dense_similarity = min_dense_similarity
+        self.rerank_candidates = max(1, int(rerank_candidates))
         self.vector_cache_path = Path(vector_cache_path) if vector_cache_path else None
+        self._clock = clock
         self._lock = threading.RLock()
         self._chunks: list[EvidenceChunk] = []
         self._chunk_by_id: dict[str, EvidenceChunk] = {}
         self._dense_matrix: Any = None
-        self._dense_failed = False
+        self._dense_retry_at = 0.0
+        self._rerank_retry_at = 0.0
+        self.last_search_stats: dict[str, Any] = {}
 
         try:
             self.connection = sqlite3.connect(":memory:", check_same_thread=False)
@@ -605,17 +631,19 @@ class HybridCodeRepositorySearch:
         self.connection.commit()
 
     def _ensure_dense_vectors(self) -> Any:
-        if self.embedder is None or self._dense_failed or not self._chunks:
+        if self.embedder is None or not self._chunks:
             return None
         with self._lock:
             if self._dense_matrix is not None:
                 return self._dense_matrix
+            if self._clock() < self._dense_retry_at:
+                return None
+            cache_conn: sqlite3.Connection | None = None
             try:
                 import numpy as np
 
                 model_tag = str(getattr(self.embedder, "model_name", "custom-embedder"))
                 cached_map: dict[str, Any] = {}
-                cache_conn: sqlite3.Connection | None = None
                 if self.vector_cache_path is not None:
                     self.vector_cache_path.parent.mkdir(parents=True, exist_ok=True)
                     cache_conn = sqlite3.connect(str(self.vector_cache_path), timeout=15)
@@ -640,39 +668,43 @@ class HybridCodeRepositorySearch:
                         cached_map[eid] = np.frombuffer(blob, dtype="float32", count=int(dim)).copy()
 
                 missing = [c for c in self._chunks if c.evidence_id not in cached_map]
-                if missing:
-                    passages = [
-                        f"file: {c.path} | symbol: {c.symbol}\n{c.content[:1800]}"
-                        for c in missing
-                    ]
+                # Persist each batch at once so a failure part-way keeps the vectors already paid for.
+                for start in range(0, len(missing), EMBEDDING_BATCH_SIZE):
+                    batch = missing[start:start + EMBEDDING_BATCH_SIZE]
                     encoded = np.asarray(
-                        self.embedder.encode(passages, is_query=False),
+                        self.embedder.encode([_passage_text(c) for c in batch], is_query=False),
                         dtype="float32",
                     )
                     if encoded.ndim == 1:
                         encoded = encoded.reshape(1, -1)
+                    if encoded.shape[0] != len(batch):
+                        raise ValueError("Embedding 返回的向量数量与代码块数量不一致。")
                     to_insert = []
-                    for chunk, vec in zip(missing, encoded):
+                    for chunk, vec in zip(batch, encoded):
                         cached_map[chunk.evidence_id] = vec
                         to_insert.append(
                             (model_tag, chunk.evidence_id, int(vec.shape[0]), vec.tobytes())
                         )
-                    if cache_conn is not None and to_insert:
+                    if cache_conn is not None:
                         cache_conn.executemany(
                             "INSERT OR REPLACE INTO code_chunk_vectors "
                             "(model_name, evidence_id, dimension, embedding) VALUES (?, ?, ?, ?)",
                             to_insert,
                         )
                         cache_conn.commit()
-                if cache_conn is not None:
-                    cache_conn.close()
 
                 ordered = [cached_map[c.evidence_id] for c in self._chunks]
                 self._dense_matrix = np.vstack(ordered).astype("float32")
                 return self._dense_matrix
-            except Exception:
-                self._dense_failed = True
+            except Exception as exc:
+                self._dense_retry_at = self._clock() + DENSE_RETRY_SECONDS
+                logger.warning(
+                    "代码向量构建失败，%.0f 秒内仅使用 BM25 检索：%s", DENSE_RETRY_SECONDS, exc
+                )
                 return None
+            finally:
+                if cache_conn is not None:
+                    cache_conn.close()
 
     def _fts_candidates(self, query: str, candidate_limit: int = 40) -> list[EvidenceChunk]:
         terms = _workspace_terms(query)
@@ -710,8 +742,32 @@ class HybridCodeRepositorySearch:
                 if sim >= self.min_dense_similarity:
                     hits.append((self._chunks[int(idx)], sim))
             return hits
-        except Exception:
+        except Exception as exc:
+            logger.warning("查询向量计算失败，本次仅使用 BM25 检索：%s", exc)
             return []
+
+    def _rerank(
+        self,
+        query: str,
+        ranked_chunks: list[EvidenceChunk],
+        weight: Callable[[EvidenceChunk], float],
+        candidate_limit: int,
+    ) -> tuple[list[EvidenceChunk], bool]:
+        """Reorder the RRF head by reranker relevance; keep the RRF order when it fails."""
+
+        if self.reranker is None or not ranked_chunks or self._clock() < self._rerank_retry_at:
+            return ranked_chunks, False
+        head = ranked_chunks[:candidate_limit]
+        try:
+            scores = [float(value) for value in self.reranker.score(query, [_passage_text(c) for c in head])]
+            if len(scores) != len(head):
+                raise ValueError("Rerank 返回的分数数量与候选数量不一致。")
+        except Exception as exc:
+            self._rerank_retry_at = self._clock() + RERANK_RETRY_SECONDS
+            logger.warning("Rerank 失败，%.0f 秒内沿用 RRF 排序：%s", RERANK_RETRY_SECONDS, exc)
+            return ranked_chunks, False
+        order = sorted(range(len(head)), key=lambda i: (-(scores[i] * weight(head[i])), i))
+        return [head[i] for i in order] + ranked_chunks[len(head):], True
 
     def _diversify_by_file(self, pool: list[EvidenceChunk]) -> list[EvidenceChunk]:
         counts: dict[str, int] = {}
@@ -730,6 +786,9 @@ class HybridCodeRepositorySearch:
         effective_limit = max(1, self.default_limit if limit is None else limit)
         fts_hits = self._fts_candidates(query, candidate_limit=max(60, effective_limit * 5))
         dense_hits = self._dense_candidates(query, candidate_limit=max(60, effective_limit * 5))
+        self.last_search_stats = {
+            "bm25_hits": len(fts_hits), "dense_hits": len(dense_hits), "reranked": False,
+        }
         if not fts_hits and not dense_hits:
             return []
 
@@ -748,19 +807,25 @@ class HybridCodeRepositorySearch:
                 + sim * 0.008
             )
 
+        def path_weight(c: EvidenceChunk) -> float:
+            if _is_test_file_path(c.path) and not wants_tests:
+                return 0.62
+            if _is_auxiliary_file_path(c.path) and not wants_aux:
+                return 0.80
+            if is_source_code_path(c.path) and not doc_query:
+                return 1.32
+            return 1.0
+
         def adjusted_score(eid: str) -> tuple[float, str, int]:
             c = self._chunk_by_id[eid]
-            base = rrf_scores[eid]
-            if _is_test_file_path(c.path) and not wants_tests:
-                base *= 0.62
-            elif _is_auxiliary_file_path(c.path) and not wants_aux:
-                base *= 0.80
-            elif is_source_code_path(c.path) and not doc_query:
-                base *= 1.32
-            return (-base, c.path, c.start_line)
+            return (-(rrf_scores[eid] * path_weight(c)), c.path, c.start_line)
 
         ranked_ids = sorted(rrf_scores.keys(), key=adjusted_score)
         ranked_chunks = [self._chunk_by_id[eid] for eid in ranked_ids]
+        ranked_chunks, reranked = self._rerank(
+            query, ranked_chunks, path_weight, max(self.rerank_candidates, effective_limit)
+        )
+        self.last_search_stats["reranked"] = reranked
 
         if not self.code_first or doc_query or effective_limit == 1:
             return ranked_chunks[:effective_limit]

@@ -62,7 +62,7 @@ flowchart TB
     subgraph Pillar4["支柱 4：四层正交状态隔离"]
         S1["L1 本轮瞬态内存"]
         S2["L2 会话 Checkpoint 与分叉对齐"]
-        S3["L3 工作区语义偏好记忆 Qwen Embedding"]
+        S3["L3 工作区语义偏好记忆 bge-m3 Embedding"]
         S4["L4 结构化认知掌握账本 workbench.sqlite"]
     end
 
@@ -101,7 +101,7 @@ flowchart TB
     2. **岗位 JD / 用户补充资料 = 选题权重偏置（Topic Bias）**：用户粘贴的 JD 仅用于调整 PPR 抽题权重（优先考察仓库中与岗位要求交集最大的模块），绝不用外部通用八股答案覆盖本仓库真实实现。
 
 ### 支柱 4：诚实证据链审计、混合代码检索与全链路容错输出
-- **多语言混合代码检索与多文件分散度控制**：[repo_search.py](repo_search.py) 新增 `HybridCodeRepositorySearch`，支持多语言 AST/大括号符号分块、SQLite FTS5 BM25 × 本地缓存 `Qwen3-Embedding-0.6B` RRF 融合排序、源码槽位优先分配与单文件首轮最多 `3` 块的分散度约束；Web 工作台单次检索扩容至 `16` 条 / `8,000` tokens（CLI 与 SWE-QA-Pro 保持 `5` 条 / `4,000` tokens 基线不变）。
+- **多语言混合代码检索与多文件分散度控制**：[repo_search.py](repo_search.py) 新增 `HybridCodeRepositorySearch`，支持多语言 AST/大括号符号分块、SQLite FTS5 BM25 × 硅基流动 `BAAI/bge-m3` 向量（本地缓存）RRF 融合排序、`BAAI/bge-reranker-v2-m3` 对前 40 个候选重排（远程失败时分级降级并冷却 60 秒重试，见 [retrieval_models.py](retrieval_models.py)）、源码槽位优先分配与单文件首轮最多 `3` 块的分散度约束；Web 工作台单次检索扩容至 `16` 条 / `8,000` tokens（CLI 与 SWE-QA-Pro 保持 `5` 条 / `4,000` tokens 基线不变）。
 - **缺口驱动闭环、固定间隔网关重试与全链路兜底输出**：升级 [llm_demo.py](llm_demo.py) 的 `assess_evidence` 输出结构化 `missing_information` 并拦截工具重复调用；内置 `FixedIntervalRetryLLM`（网关瞬时错误按固定 `10s` 间隔、最多重试 `6` 次）；启用 `guarantee_output=True` 与中断会话自动恢复，确保任何网关异常下均能输出带真实源码引用的可读总结。
 - **后置确定性引用审计器（Citation Auditor）**：回答生成后用纯代码核对正文中所有 `[EVIDENCE:<id>]`，标记三态：
   - `LOCATED`：证据 ID 存在于本轮工具结果，精确反查文件、行号与符号（UI 标为**「代码来源可定位」**，不夸大为「结论已验证」）；
@@ -110,7 +110,7 @@ flowchart TB
 - **四层正交状态隔离与时间旅行对齐**：
   1. **L1 本轮瞬态**：`prepare_turn` 归零，受 [request_budget.py](request_budget.py) 消息组配对裁减保护；
   2. **L2 会话 Checkpoint（`checkpoints.sqlite`）**：按 `thread_id` 存对话与滚动摘要；当用户触发旧消息分叉重跑（`repeat_message_index`）时，同步按 `turn_index` 归档/清理后续被替换分支的证据快照，消除状态残留；
-  3. **L3 工作区语义偏好记忆（`long_term_memory.sqlite`）**：[memory.py](memory.py) 本地 Qwen 向量去重存储，补齐列表查看、手动新增、纠错编辑、软删除与「自动提取开关」；
+  3. **L3 工作区语义偏好记忆（`long_term_memory.sqlite`）**：[memory.py](memory.py) bge-m3 向量去重存储（向量按模型标记，换模型自动重算），补齐列表查看、手动新增、纠错编辑、软删除与「自动提取开关」；
   4. **L4 结构化认知掌握账本（`workbench.sqlite` 关系表）**：独立存储模块/概念掌握状态、Rubric 判断依据、智能锚点与用户手动覆盖，坚决不混入向量库。
 - **前端三图解耦**：视觉与交互上严格区分 **① 项目架构图**（代码怎么跑）、**② 学习路线导览图**（下一步学什么、哪块已掌握/已漂移）、**③ 本轮执行与预算轨迹**（StateGraph 节点进度与证据命中）。
 
@@ -195,7 +195,7 @@ flowchart TB
 1. **后端离线回归与编译检查**（使用项目 Python 3.13 环境，全程断网无 API Key 可跑通）：
    ```powershell
    python -m unittest discover -v
-   python -m compileall -q main.py llm_demo.py memory.py project_docs.py repo_search.py request_budget.py repo_map.py learning_engine.py interview_probes.py interview_engine.py web_app.py experiments tests
+   python -m compileall -q main.py llm_demo.py memory.py project_docs.py repo_search.py retrieval_models.py request_budget.py repo_map.py learning_engine.py interview_probes.py interview_engine.py web_app.py experiments tests
    python -m pip check
    ```
    - 专项单测覆盖：PPR 图排序确定性、符号表门禁拦截幻觉路径、代码行平移自愈与哈希漂移检测、工具重复调用幂等拦截、`CitationAuditor` 三态分类、Checkpoint 分叉重跑快照清理、`HiddenRubric` 追问轮数上限与防泄露、双源面试探针隔离。

@@ -48,7 +48,7 @@ from llm_demo import (
     create_llm,
     project_path,
 )
-from memory import LocalEmbeddingModel, LongTermMemoryStore
+from memory import LongTermMemoryStore
 from project_docs import (
     WEB_EVIDENCE_TOKENS_PER_TOOL_CALL,
     WEB_SEARCH_MAX_RESULTS,
@@ -63,6 +63,8 @@ from repo_map import (
     generate_learning_plan,
     resolve_anchor_drift,
 )
+from repo_search import DEFAULT_RERANK_CANDIDATES
+from retrieval_models import create_retrieval_models
 
 logger = logging.getLogger("langgraph_web")
 LOCAL_USER_ID = "local-web"
@@ -1594,9 +1596,13 @@ async def _default_runtime(data_dir: Path) -> AsyncIterator[dict[str, Any]]:
     checkpoint_path = project_path(os.getenv("LANGGRAPH_CHECKPOINT_DB", "memory/checkpoints.sqlite"))
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     memory_path = project_path(os.getenv("LANGGRAPH_MEMORY_DB", "memory/long_term_memory.sqlite"))
-    embedding_name = os.getenv("EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-0.6B").strip()
-    embedding_cache = project_path(os.getenv("EMBEDDING_CACHE_DIR", "models/embeddings"))
-    embedder = LocalEmbeddingModel(embedding_name, cache_dir=embedding_cache)
+    try:
+        retrieval = create_retrieval_models()
+    except Exception:
+        llm.root_client.close()
+        raise
+    embedder = retrieval.embedder
+    rerank_candidates = int(os.getenv("RERANK_CANDIDATES", str(DEFAULT_RERANK_CANDIDATES)))
     vector_cache_path = data_dir / "code_vectors.sqlite"
     search_limit = int(os.getenv("WEB_SEARCH_MAX_RESULTS", str(WEB_SEARCH_MAX_RESULTS)))
     evidence_budget_tokens = int(
@@ -1635,6 +1641,8 @@ async def _default_runtime(data_dir: Path) -> AsyncIterator[dict[str, Any]]:
                             tool_observer=tool_events.append,
                             embedder=embedder,
                             vector_cache_path=vector_cache_path,
+                            reranker=retrieval.reranker,
+                            rerank_candidates=rerank_candidates,
                             search_limit=search_limit,
                             evidence_budget_tokens=evidence_budget_tokens,
                         ))
@@ -1684,6 +1692,7 @@ async def _default_runtime(data_dir: Path) -> AsyncIterator[dict[str, Any]]:
                     await stack.aclose()
     finally:
         memory_store.close()
+        retrieval.close()
         llm.root_client.close()
 
 
@@ -2055,6 +2064,8 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=f"Embedding 服务暂不可用：{exc}") from None
 
     @app.put("/api/workspaces/{workspace_id}/memories/{memory_id}")
     async def edit_workspace_memory(
@@ -2080,6 +2091,8 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=f"Embedding 服务暂不可用：{exc}") from None
         if updated is None:
             raise HTTPException(status_code=404, detail="指定的长期记忆不存在。")
         return updated

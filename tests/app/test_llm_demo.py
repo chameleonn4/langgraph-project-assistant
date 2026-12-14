@@ -567,6 +567,36 @@ class LLMGraphTests(unittest.TestCase):
                 self.assertEqual(store.save_candidates("alice", "thread", ["喜欢实践"]), 1)
                 self.assertEqual(store.search("alice", "实践")[0]["content"], "喜欢实践")
 
+    def test_embedding_outage_skips_memory_retrieval_instead_of_failing_the_turn(self):
+        class FlakyEmbedder:
+            model_name = "fake:flaky"
+            down = False
+
+            def encode(self, texts, *, is_query=False):
+                if self.down:
+                    raise RuntimeError("硅基流动请求失败（ConnectError），请检查网络。")
+                return np.ones((len(texts), 2), dtype="float32")
+
+        async def run(tools):
+            with tempfile.TemporaryDirectory() as directory:
+                embedder = FlakyEmbedder()
+                with LongTermMemoryStore(Path(directory) / "memory.sqlite", embedder) as store:
+                    store.add_memory("alice", "用户喜欢动手实践")
+                    embedder.down = True
+                    model = FakeChatModel(["照常回答。", "NONE"])
+                    graph = build_graph(model, tools=tools, memory_store=store, user_id="alice",
+                                        guarantee_output=True)
+                    result = await graph.ainvoke({"messages": [HumanMessage("你好")], "steps": []})
+                    self.assertEqual(result["answer"], "照常回答。")
+                    self.assertIn("retrieve_memory(skip)", result["steps"])
+                    self.assertEqual(result["retrieved_memories"], [])
+
+                    strict = build_graph(FakeChatModel(["x"]), tools=tools, memory_store=store, user_id="alice")
+                    with self.assertRaises(RuntimeError):
+                        await strict.ainvoke({"messages": [HumanMessage("你好")], "steps": []})
+
+        self.with_mcp_tools(run)
+
     def test_long_term_memory_is_isolated_between_projects_of_the_same_user(self):
         class FakeEmbedder:
             def encode(self, texts, *, is_query=False):

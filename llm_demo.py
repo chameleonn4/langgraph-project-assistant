@@ -26,9 +26,10 @@ from langgraph.prebuilt import ToolNode
 from langgraph.runtime import Runtime
 from openai import APIConnectionError, APIStatusError, APITimeoutError
 
-from memory import LocalEmbeddingModel, LongTermMemoryStore
+from memory import LongTermMemoryStore
 from project_docs import tuned_project_docs_server
-from repo_search import is_doc_focused_query, is_source_code_path
+from repo_search import DEFAULT_RERANK_CANDIDATES, is_doc_focused_query, is_source_code_path
+from retrieval_models import create_retrieval_models
 from request_budget import RequestBudget
 
 MAX_RETRIEVAL_ROUNDS = 4
@@ -704,12 +705,21 @@ def build_graph(
             return {"steps": [*state.get("steps", []), "retrieve_memory(skip)"]}
         workspace_id = current_workspace_id(runtime)
         search_options = {"workspace_id": workspace_id} if workspace_id else {}
-        memories = await asyncio.to_thread(
-            memory_store.search,
-            current_user_id(runtime),
-            state["current_task"],
-            **search_options,
-        )
+        try:
+            memories = await asyncio.to_thread(
+                memory_store.search,
+                current_user_id(runtime),
+                state["current_task"],
+                **search_options,
+            )
+        except Exception:
+            # A remote embedding outage must not cost the user this turn's answer.
+            if not guarantee_output:
+                raise
+            return {
+                "retrieved_memories": [],
+                "steps": [*state.get("steps", []), "retrieve_memory(skip)"],
+            }
         return {
             "retrieved_memories": memories,
             "steps": [*state.get("steps", []), "retrieve_memory"],
@@ -1321,13 +1331,6 @@ async def run_once(graph, user_input: str, thread_id: str) -> dict:
 
 async def _run_cli(args: argparse.Namespace) -> int:
     load_dotenv(Path(__file__).with_name(".env"), override=False)
-    if args.download_embedding:
-        model_name = os.getenv("EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-0.6B").strip()
-        cache_dir = project_path(os.getenv("EMBEDDING_CACHE_DIR", "models/embeddings"))
-        dimension = LocalEmbeddingModel(model_name, cache_dir=cache_dir).warm_up()
-        print(f"Embedding 模型已就绪：{model_name}\n向量维度：{dimension}\n本地缓存：{cache_dir}")
-        return 0
-
     llm = create_llm(
         timeout=float(os.getenv("OPENAI_TIMEOUT", "120")),
         max_retries=int(os.getenv("OPENAI_MAX_RETRIES", str(DEFAULT_WEB_MAX_RETRIES))),
@@ -1352,9 +1355,8 @@ async def _run_cli(args: argparse.Namespace) -> int:
         checkpoint_path = project_path(os.getenv("LANGGRAPH_CHECKPOINT_DB", "memory/checkpoints.sqlite"))
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         memory_path = project_path(os.getenv("LANGGRAPH_MEMORY_DB", "memory/long_term_memory.sqlite"))
-        model_name = os.getenv("EMBEDDING_MODEL", "Qwen/Qwen3-Embedding-0.6B").strip()
-        embedding_cache = project_path(os.getenv("EMBEDDING_CACHE_DIR", "models/embeddings"))
-        embedder = LocalEmbeddingModel(model_name, cache_dir=embedding_cache)
+        retrieval = create_retrieval_models()
+        embedder = retrieval.embedder
         memory_store = LongTermMemoryStore(
             memory_path,
             embedder,
@@ -1375,6 +1377,8 @@ async def _run_cli(args: argparse.Namespace) -> int:
                             token_counter=llm.get_num_tokens,
                             embedder=embedder,
                             vector_cache_path=vector_cache_path,
+                            reranker=retrieval.reranker,
+                            rerank_candidates=int(os.getenv("RERANK_CANDIDATES", str(DEFAULT_RERANK_CANDIDATES))),
                         )
                     )
                     adapter = await stack.enter_async_context(MCPAdapter(server))
@@ -1395,6 +1399,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
                         await run_once(graph, " ".join(args.prompt), thread_id)
                         return 0
                     print(f"接口：{os.getenv('OPENAI_BASE_URL')}\n模型：{llm.model_name}", flush=True)
+                    print(f"检索：{retrieval.describe()}", flush=True)
                     print("LLM 交互模式；输入 quit 退出。相同 thread_id 会恢复对话，长期记忆按 user_id 共享。")
                     while True:
                         try:
@@ -1408,6 +1413,7 @@ async def _run_cli(args: argparse.Namespace) -> int:
                     return 0
         finally:
             memory_store.close()
+            retrieval.close()
     finally:
         llm.root_client.close()
 
@@ -1417,7 +1423,6 @@ def cli(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--list-models", action="store_true", help="查询模型 ID，需要 Key")
     mode.add_argument("--check", action="store_true", help="发送一次短请求验证连接，需要 Key")
-    mode.add_argument("--download-embedding", action="store_true", help="下载并本地加载 Embedding 模型，无需 API Key")
     parser.add_argument("--thread-id", default=None, help="对话 ID；相同 ID 恢复历史，不同 ID 隔离")
     parser.add_argument("--user-id", default=None, help="长期记忆所属用户 ID")
     parser.add_argument("prompt", nargs="*", help="用户输入；不填则进入交互模式")
