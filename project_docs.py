@@ -496,9 +496,11 @@ def tuned_project_docs_server(
     vector_cache_path: str | Path | None = None,
     search_limit: int | None = None,
     evidence_budget_tokens: int | None = DEFAULT_EVIDENCE_TOKENS_PER_TOOL_CALL,
+    reranker: object = None,
+    rerank_candidates: int | None = None,
 ):
-    """Production code-first Hybrid (BM25 + Dense) or FTS5 tools with per-call evidence budget."""
-    from repo_search import Fts5RepositorySearch, HybridCodeRepositorySearch
+    """Production code-first Hybrid (BM25 + Dense + Rerank) or FTS5 tools with per-call evidence budget."""
+    from repo_search import DEFAULT_RERANK_CANDIDATES, Fts5RepositorySearch, HybridCodeRepositorySearch
 
     project_root = Path(root).resolve()
     if not project_root.is_dir():
@@ -514,7 +516,7 @@ def tuned_project_docs_server(
                 continue
 
     effective_limit = search_limit if search_limit is not None else MAX_RESULTS
-    if dynamic or embedder is not None or search_limit is not None:
+    if dynamic or embedder is not None or reranker is not None or search_limit is not None:
         index = HybridCodeRepositorySearch(
             project_root,
             corpus=None if dynamic else allowed_corpus(),
@@ -522,6 +524,8 @@ def tuned_project_docs_server(
             vector_cache_path=vector_cache_path,
             code_first=True,
             default_limit=effective_limit,
+            reranker=reranker,
+            rerank_candidates=DEFAULT_RERANK_CANDIDATES if rerank_candidates is None else rerank_candidates,
         )
     else:
         index = Fts5RepositorySearch(project_root, corpus=allowed_corpus())

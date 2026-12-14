@@ -6,6 +6,7 @@ openai>=2.45,<3
 python-dotenv>=1.0.0,<2
 langgraph-checkpoint-sqlite>=3.1.0,<4
 numpy>=1.26,<3
+# 以下四项仅供 SWE-QA-Pro 本地检索实验加载本地模型；应用本身通过硅基流动计算向量。
 sentence-transformers>=4.1.0,<6
 huggingface-hub>=0.34.0,<3
 torch>=2.4,<3

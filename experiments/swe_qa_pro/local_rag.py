@@ -24,7 +24,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from llm_demo import create_llm, project_path
 from .retry import DEFAULT_RETRY_POLICY, ModelRequestFailure, RequestRetrier
-from memory import LocalEmbeddingModel
+from .local_embedding import LocalEmbeddingModel
 from project_docs import MAX_RESULTS, _workspace_terms
 from repo_search import EvidenceChunk, _eligible_corpus, _make_chunk
 

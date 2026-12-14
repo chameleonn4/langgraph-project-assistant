@@ -17,14 +17,16 @@ repo_map.py              AST/导入符号依赖图、双模 Personalized PageRan
 learning_engine.py       前置 Hidden Rubric 出题器与有界费曼追问验证状态机（M3）
 interview_probes.py      六大工程切面探针矩阵与初/高级评估量表（M4）
 interview_engine.py      本地源码事实 × 岗位 JD 偏置双源正交面试状态机与三维复盘报告（M4）
-memory.py                本地 Qwen Embedding 封装与长期记忆存储（支持检索、CRUD 与软删除）
+memory.py                长期记忆存储（支持检索、CRUD 与软删除；向量按模型标记，换模型自动重算）
 project_docs.py          只读 MCP 项目资料搜索、读取、源码切片与安全目录边界
-repo_search.py           多语言 AST/符号分块、BM25 索引与 BM25 × Qwen 稠密混合 RRF 代码检索
+repo_search.py           多语言 AST/符号分块、BM25 索引与 BM25 × 向量 RRF + Rerank 混合代码检索
+retrieval_models.py      硅基流动 bge-m3 Embedding 与 bge-reranker-v2-m3 Rerank 客户端（限流退避重试）
 request_budget.py        成对工具历史保护的模型请求上下文预算裁剪模块
 experiments/swe_qa_pro/  SWE-QA-Pro 检索对照实验代码
   prepare.py             准备固定版本的问题集、源码快照和官方评分提示词
   runner.py              运行、评分和配对比较检索实验
   local_rag.py           本地 Qwen 向量检索与重排实验
+  local_embedding.py     实验专用的本地 SentenceTransformers Embedding 加载器（应用本身不使用）
   io.py                  实验 JSONL 读写校验
   retry.py               实验模型请求错误分类与重试
   trace.py               记录实验模型请求与响应诊断
@@ -55,7 +57,7 @@ requirements.txt         Python 依赖范围
    - **防漂移 CodeTour 分步导览**：支持「了解项目全貌 / 追踪一个功能 / 深入一个概念」，使用带种子偏置的 Personalized PageRank 切出最小调用子图；每步绑定 `SmartAnchor(path, symbol, start_line, end_line, content_hash)`，代码行号平移时自动自愈重定位，函数逻辑重构时显式标记「代码已演进」。
    - **边读边练与认知掌握账本**：服务端先基于真实源码锁定前端不可见的 `HiddenRubric`，提供两级防剧透代码线索、最多 2 轮有界追问与概念混淆归因；评估结果写入关系型掌握账本（支持查看依据、检测代码漂移与手动覆盖纠错）。
 2. **源码优先自由问答与诚实引用审计（M1）**：
-   - **多语言混合代码检索**：在 Python AST、Markdown、YAML 分块基础上扩展 TypeScript/JavaScript/Go/Rust/Java/C++ 符号分块，融合 SQLite FTS5 BM25 与本地缓存的 `Qwen3-Embedding-0.6B` 稠密向量 RRF 排序，优先保障源码槽位并限制单文件首轮霸榜（`max_per_file_first_pass = 3`）。
+   - **多语言混合代码检索**：在 Python AST、Markdown、YAML 分块基础上扩展 TypeScript/JavaScript/Go/Rust/Java/C++ 符号分块，融合 SQLite FTS5 BM25 与硅基流动 `BAAI/bge-m3` 稠密向量（本地缓存）做 RRF 排序，再用 `BAAI/bge-reranker-v2-m3` 对前 40 个候选重排，优先保障源码槽位并限制单文件首轮霸榜（`max_per_file_first_pass = 3`）。
    - **后置三态引用审计与全链路兜底输出**：纯代码核验回答中的 `[EVIDENCE:<id>]`（区分 `LOCATED` 可定位、`TRUNCATED_SOURCE` 预算截断提示、`UNGROUNDED_ID` 幻觉剥离）；开启 `guarantee_output=True` 与中断会话自动恢复，任何网关波动下均保证返回可读的源码依据总结。
    - **可调节代码核查栏**：右侧代码依据与原文件上下文窗口支持鼠标拖拽左边界自由拉宽、一键宽屏切换与窗口增高。
 3. **双源正交项目深挖面试演练（M4）**：
@@ -75,11 +77,12 @@ python -m pip check
 Copy-Item .env.example .env
 ```
 
-真实模型调用需在本地 `.env` 中配置 `OPENAI_API_KEY`、`OPENAI_BASE_URL` 和 `OPENAI_MODEL`（切勿提交 `.env`）。普通助手与 Web 工作台的本地 Embedding 自动优先使用 CUDA，无 CUDA 时可在 CPU 运行。首次运行前可预下载并校验本地 `Qwen/Qwen3-Embedding-0.6B` 模型：
+真实模型调用需在本地 `.env` 中配置 `OPENAI_API_KEY`、`OPENAI_BASE_URL` 和 `OPENAI_MODEL`（切勿提交 `.env`）。
 
-```powershell
-python llm_demo.py --download-embedding
-```
+代码检索与长期记忆使用硅基流动的免费模型 `BAAI/bge-m3`（Embedding）与 `BAAI/bge-reranker-v2-m3`（Rerank），需在 `.env` 中填写 `SILICONFLOW_API_KEY`（免费模型需先在硅基流动完成实名认证）。应用不再加载本地 Embedding 模型，也不需要 GPU。
+
+> [!NOTE]
+> 启用后，工作区源码片段、检索问题与长期记忆文本会发送到硅基流动计算向量与相关度；代码块向量缓存在本机 `memory/code_vectors.sqlite`，同一代码块只上传计算一次。远程调用失败时自动降级：向量不可用则仅用 BM25，Rerank 不可用则沿用 RRF 排序，60 秒后再重试，本轮回答不受影响。
 
 ## 运行方式
 
@@ -147,16 +150,16 @@ flowchart TD
 
 | 运行场景 | 检索范围与引擎 | 单次返回条数上限 | 单次证据预算 |
 |---|---|---|---|
-| **CLI 默认模式** | `ALLOWED_DOCS` 固定白名单 + SQLite FTS5 BM25 | `5` 个证据块 | `4,000` 模型 tokens |
+| **CLI 默认模式** | `ALLOWED_DOCS` 固定白名单 + `HybridCodeRepositorySearch`（BM25 × 硅基流动 `BAAI/bge-m3` 向量 RRF 融合 → `BAAI/bge-reranker-v2-m3` 重排） | `5` 个证据块 | `4,000` 模型 tokens |
 | **SWE-QA-Pro 评测** | 固定 commit 仓库快照 + 对照策略（`baseline` / `fts5_bm25` / `local_*`） | 默认 `5`（可配） | 默认 `4,000` tokens（可配） |
-| **Web 学习工作台** | 工作区安全源码文件 + `HybridCodeRepositorySearch`（BM25 × 本地 Qwen 向量 RRF + 源码槽位优先 + 单文件首轮上限 3） | 默认 `16` 个证据块（`WEB_SEARCH_MAX_RESULTS`） | 默认 `8,000` 模型 tokens（`WEB_EVIDENCE_TOKENS_PER_TOOL_CALL`） |
+| **Web 学习工作台** | 工作区安全源码文件 + `HybridCodeRepositorySearch`（BM25 × 硅基流动 `BAAI/bge-m3` 向量 RRF 融合 → `BAAI/bge-reranker-v2-m3` 重排 + 源码槽位优先 + 单文件首轮上限 3） | 默认 `16` 个证据块（`WEB_SEARCH_MAX_RESULTS`） | 默认 `8,000` 模型 tokens（`WEB_EVIDENCE_TOKENS_PER_TOOL_CALL`） |
 
 ## 四层正交本地存储
 
 1. **L1 本轮瞬态状态**：每次 `prepare_turn` 重置，由 `request_budget.py` 在超限时按成对工具消息组安全裁减。
 2. **L2 会话 Checkpoint（`memory/checkpoints.sqlite`）**：`AsyncSqliteSaver` 按 `thread_id` 持久化对话消息与会话摘要。
-3. **L3 语义偏好长期记忆（`memory/long_term_memory.sqlite`）**：基于本地 `Qwen/Qwen3-Embedding-0.6B` 存储跨会话用户背景与偏好，支持工作台内查看、新增、编辑、软删除与「自动提取开关」。
-4. **L4 工作台与认知掌握账本（`memory/workbench.sqlite`）**：结构化存储工作区、会话元数据、每轮证据快照 `turn_runs`、仓库拓扑缓存 `repo_maps`、学习路线 `learning_plans`/`learning_steps`、费曼练习 `practice_challenges`、掌握记录 `mastery_records` 与面试演练 `interview_sessions`。代码块向量缓存独立保存在 `memory/code_vectors.sqlite`（按 `content_hash` 增量复用）。
+3. **L3 语义偏好长期记忆（`memory/long_term_memory.sqlite`）**：基于硅基流动 `BAAI/bge-m3` 向量存储跨会话用户背景与偏好，支持工作台内查看、新增、编辑、软删除与「自动提取开关」。
+4. **L4 工作台与认知掌握账本（`memory/workbench.sqlite`）**：结构化存储工作区、会话元数据、每轮证据快照 `turn_runs`、仓库拓扑缓存 `repo_maps`、学习路线 `learning_plans`/`learning_steps`、费曼练习 `practice_challenges`、掌握记录 `mastery_records` 与面试演练 `interview_sessions`。代码块向量缓存独立保存在 `memory/code_vectors.sqlite`（按模型名 + 证据 ID 增量复用，每批写入后立即落盘）。
 
 ## SWE-QA-Pro 检索对照实验
 
@@ -197,7 +200,7 @@ python -m experiments.swe_qa_pro.runner compare --baseline benchmark_data/swe_qa
 
 ```powershell
 python -m unittest discover -v
-python -m compileall -q main.py llm_demo.py memory.py project_docs.py repo_search.py request_budget.py repo_map.py learning_engine.py interview_probes.py interview_engine.py web_app.py experiments tests
+python -m compileall -q main.py llm_demo.py memory.py project_docs.py repo_search.py retrieval_models.py request_budget.py repo_map.py learning_engine.py interview_probes.py interview_engine.py web_app.py experiments tests
 python -m pip check
 python main.py "StateGraph 更新示例"
 ```
